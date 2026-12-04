@@ -8,6 +8,7 @@
 //   3. 任何缺失的 API 都以「默认值 + Promise.resolve() / no-op」形式降级，绝不抛错导致 UI 崩溃。
 
 import type { MockIndexEntry, MockSession } from './bossclaw/mockInterviewTypes';
+import type { ConversationListResult, ConversationReadResult } from './bossclaw/conversationRepo';
 import type { QueueFilePayload } from './bossclaw/queueTypes';
 import type { BankMeta, BankQuestion } from './bossclaw/mockInterviewBank';
 import type {
@@ -30,6 +31,21 @@ export interface CamoufoxApiStatus {
   ready?: boolean;
   message?: string;
   engine?: unknown;
+}
+
+/** 控制桥状态（OpenClaw 页接管卡片）：只读、不含令牌（2026-12 外部 Agent 接管） */
+export interface ControlBridgeStatus {
+  enabled: boolean;
+  /** 开启方式说明（CLI 开关 / 环境变量 / 未开启） */
+  via?: string;
+  /** 显式关闭（--no-control-bridge / BOSSCLAW_CONTROL=0）：页面开关不能推翻，须去掉参数重启 */
+  hardDisabled?: boolean;
+  /** 是否真正监听成功（端口回退全失败时为 false） */
+  listening: boolean;
+  /** 实际监听端口（未监听为 null） */
+  port?: number | null;
+  /** 信息文件发布结果：ok 为假时外部无法发现本桥（含 file 与 error，不含令牌） */
+  info?: { ok: boolean; file: string | null; error: string | null } | null;
 }
 
 const noop = () => {};
@@ -146,11 +162,65 @@ export const electronApi = {
         return '';
       }
     },
+    /** 控制桥状态（只读、不含令牌）。preload 缺方法（旧构建）时返回兜底值，不抛错。 */
+    controlStatus: async (): Promise<ControlBridgeStatus> => {
+      try {
+        const fn = (api() as { controlBridgeStatus?: () => Promise<{ ok: boolean; status?: ControlBridgeStatus }> }).controlBridgeStatus;
+        if (!fn) return { enabled: false, listening: false };
+        const r = await fn();
+        const st = r?.status;
+        if (!st) return { enabled: false, listening: false };
+        return {
+          enabled: Boolean(st.enabled),
+          via: st.via,
+          hardDisabled: Boolean(st.hardDisabled),
+          listening: Boolean(st.listening),
+          port: typeof st.port === 'number' ? st.port : null,
+          info: st.info || null,
+        };
+      } catch {
+        return { enabled: false, listening: false };
+      }
+    },
+  },
+
+  // 跟聊会话记录（外部 Agent 接管，2026-12）：渲染层经 conversationRepo.ts 封装调用
+  conversation: {
+    append: async (input: unknown): Promise<{ ok: boolean; appended?: number; total?: number; divergent?: boolean; reason?: string; error?: string }> => {
+      const fn = (api() as { conversationAppend?: (i: unknown) => Promise<unknown> }).conversationAppend;
+      if (!fn) return { ok: false, error: 'conversationAppend 不可用' };
+      const r = (await fn(input)) as Record<string, unknown>;
+      return (r || { ok: false }) as never;
+    },
+    list: async (opts: { limit?: number; offset?: number } = {}): Promise<ConversationListResult> => {
+      const fn = (api() as { conversationList?: (o: unknown) => Promise<unknown> }).conversationList;
+      if (!fn) return { ok: false, total: 0, conversations: [], error: 'conversationList 不可用' };
+      return ((await fn(opts)) as ConversationListResult) || { ok: false, total: 0, conversations: [] };
+    },
+    read: async (opts: { key: string; cursor?: number; limit?: number }): Promise<ConversationReadResult> => {
+      const fn = (api() as { conversationRead?: (o: unknown) => Promise<unknown> }).conversationRead;
+      if (!fn) return { ok: false, error: 'conversationRead 不可用' };
+      return ((await fn(opts)) as ConversationReadResult) || { ok: false };
+    },
+    export: async (): Promise<{ ok: boolean; text?: string; skipped?: number; error?: string }> => {
+      const fn = (api() as { conversationExport?: () => Promise<unknown> }).conversationExport;
+      if (!fn) return { ok: false, error: 'conversationExport 不可用' };
+      return ((await fn()) as { ok: boolean; text?: string; skipped?: number; error?: string }) || { ok: false };
+    },
+    import: async (text: string): Promise<{ ok: boolean; count?: number; error?: string }> => {
+      const fn = (api() as { conversationImport?: (t: string) => Promise<unknown> }).conversationImport;
+      if (!fn) return { ok: false, error: 'conversationImport 不可用' };
+      return ((await fn(text)) as { ok: boolean; count?: number; error?: string }) || { ok: false };
+    },
+    clear: async (): Promise<{ ok: boolean; error?: string }> => {
+      const fn = (api() as { conversationClear?: () => Promise<unknown> }).conversationClear;
+      if (!fn) return { ok: false, error: 'conversationClear 不可用' };
+      return ((await fn()) as { ok: boolean; error?: string }) || { ok: false };
+    },
   },
 
   // P05：LLM 主进程代理（主进程 Node fetch 转发，规避渲染层 CORS）
-  llmProxy: async (
-    url: string,
+  llmProxy: async (    url: string,
     payload: unknown,
     apiKey: string,
     timeoutMs?: number

@@ -5,7 +5,7 @@
 
 - **零依赖**：只用 Node 内置模块实现 JSON-RPC / stdio 协议，不需要 `npm install`，不会因依赖问题启动失败。
 - **传输**：stdio（标准 MCP 传输）。
-- **9 个工具**，分 3 组：运行控制（3）/ 应用控制（2）/ agent 代答（4）。只面向「控制已安装应用」，不提供任何测试/开发类能力。
+- **10 个工具**，分 3 组：运行控制（3）/ 应用控制（2）/ agent 代答（5）。只面向「控制已安装应用」，不提供任何测试/开发类能力。
 - **单向链路**：仅外部 agent → MCP → 应用（启动 / 状态 / 白名单动作）。应用内 AI 在未配置 API Key 时，若 agent 在线则交 **agent 代答**（见 §4），否则走**本地规则**兜底。
 
 ---
@@ -37,6 +37,19 @@
 
 启用步骤（WorkBuddy）：连接器管理页 → 右上角「自定义连接器」→ 找到 `bossclaw` → 点「信任」。
 其他客户端按各自 MCP 配置方式添加即可（stdio）。
+
+注册片段不用手填占位符——入口自带生成器，按**本机绝对路径**打印（`command` 取当前运行的那个 node）：
+
+```bash
+node mcp/bossclaw-mcp/bin/bossclaw-mcp.mjs --print-config          # 通用 mcpServers 形态（WorkBuddy / Cursor 等）
+node mcp/bossclaw-mcp/bin/bossclaw-mcp.mjs --print-config zcode    # ZCode 形态（见下）
+```
+
+**ZCode**（用户级 `~/.zcode/cli/config.json` → `mcp.servers`；服务条目是 strict schema，多一个未知键整条被丢弃；**不展开 `${...}` 模板**，所以必须绝对路径）：
+
+1. 运行 `--print-config zcode`，把输出 JSON 里的 `mcp.servers.bossclaw` 合并进 `~/.zcode/cli/config.json`（工作区级则写进 `<仓库>/.zcode/config.json` 的 `mcp.servers`，用户级同名条目优先）。
+2. 重开会话；Settings → MCP 里 `bossclaw` 应显示已连接，`tools/list` 为 10 个工具。
+3. `timeoutMs: 90000` 覆盖长轮询上限（55s）与普通动作；要跑 `aiAnalyzeJob` / `aiTailorResume`（最长 200s）时临时调到 210000 以上。
 
 > ⚠️ 注册的是 **MCP 服务进程**；要让 MCP 真正能操作应用，**应用侧还要开着控制桥**。
 > 用仓库根目录的 `start-bossclaw.cmd` 启动即可（本地启动器默认已开启，见 §3.1）；
@@ -109,6 +122,7 @@ node test/bridge-e2e.mjs        # 全链路（自动起一个隔离实例，会�
 | `bossclaw_agent_tasks` | 领取待代答任务（含完整提示词与期望输出格式）。**该调用同时是心跳**——应用只在最近 90s 内有过本调用时才把 AI 任务交给 agent。建议 `waitMs: 30000` 长轮询 |
 | `bossclaw_agent_submit` | `{ id, content }` 回填回答：`jsonMode` 任务必须是合法 JSON 字符串，否则为纯文本；应用按与真实模型调用相同的口径解析并继续它自己的校验链 |
 | `bossclaw_agent_cancel` | `{ id, reason? }` 放弃某任务，让应用**立刻**回落本地规则（不必等满超时） |
+| `bossclaw_agent_wake` | **持续在场用这个**（应用无法主动调用 agent）：返回可直接后台运行的唤醒命令（node 与脚本都是本机绝对路径）与循环协议。脚本领到任务即退出并唤醒会话 → 逐条 `bossclaw_agent_submit` / `bossclaw_agent_cancel` → **整批处理完**再重新拉起；同一时间只跑一个监听 |
 | `bossclaw_agent_send` | `{ greeting? }` 代答组内**唯一发送类能力**：仅当用户已在应用内开启「全自动」（`executionMode==='auto'`）时可用，走 webview 链路并复用应用自带安全投递引擎（`deliverySendNow`，招呼语非空 / 外部网申跳过 / 气泡确认 / 风控即停等不变量由应用强制）；review 模式一律拒绝，只能 `deliveryDraft` 草拟 + 人工发送 |
 
 这三个动作同样存在于渲染层白名单里（`agentTasks` / `agentSubmit` / `agentCancel`），必要时也能通过 `bossclaw_app_action` 直接调用；常规用法请走上面的专用工具。`bossclaw_agent_send` 透传渲染层白名单的 `deliverySendNow`（门控与实现以 `controlRuntime.ts` 为唯一权威）。
@@ -252,7 +266,8 @@ MCP 不提供「应用未运行时」的离线文件 / 快照诊断——安装�
 
 ```
 mcp/bossclaw-mcp/
-├── bin/bossclaw-mcp.mjs        入口（stdio）
+├── bin/bossclaw-mcp.mjs        入口（stdio；`--print-config [zcode]` 打印现成注册片段）
+├── bin/agent-wake.mjs          唤醒脚本（外部 Agent 的后台监听命令，经 bossclaw_agent_wake 下发）
 ├── src/
 │   ├── server.mjs              MCP JSON-RPC 骨架（initialize / tools/list / tools/call / ping）
 │   ├── context.mjs             路径解析（含已安装版应用自动探测）、进程执行器（env 清理 + 超时）、控制桥客户端
@@ -290,3 +305,37 @@ desktop-app/
 - 应用内 AI 未配置 API Key 时：agent 在线（最近 90s 内调用过 `bossclaw_agent_tasks`）则交给 agent 代答；否则回落本地规则。
   因此无密钥时 `bossclaw_app_action` 的 AI 动作既可能是 agent 代答结果、也可能是本地结果，取决于当时有没有心跳；
   具体来源可在日志与 `bossclaw_app_state.agentAnswer` 里看到。
+
+## 跟聊会话记录（只读，外部 Agent 接管）
+
+外部接管的跟聊往来落盘在 `<userData>/conversations/`，经两个只读动作按会话读取：
+
+- `app_action` + `conversationList{limit?,offset?}`：会话列表元数据（键 / 公司 / 岗位 / 消息数 / 最近一条摘要），不含正文。
+- `app_action` + `conversationRead{key,cursor?,limit?}`：按键 + 游标分页读双方消息与事件。消息带 `source`（`key`/`external`/`local`/`manual`/`unknown`/`hr`）——外部续接时据此读完整往来。
+
+任务（`bossclaw_agent_tasks`）带 `jobRef` 岗位引用：平台 / 会话 / 公司 / 岗位标题 / 队列条目 id，可配合 `bossclaw_app_state` 深读岗位信息。
+
+## 唤醒脚本（外部 Agent 接管的「领到任务即被唤起」）
+
+`bin/agent-wake.mjs` 是给外部 Agent（ZCode 等）的后台命令运行的轮询脚本。**会话型 agent 不要手拼这条命令**：连上本 MCP 后调 `bossclaw_agent_wake`，它按本机路径给出后台命令与循环协议。
+
+```
+node bin/agent-wake.mjs [--max-wait <ms>] [--limit <n>] [--auto-reply]
+```
+
+- 长轮询 `agentTasks`（单次调用即心跳，窗口 90s）；**一次最多领取 5 条**（`--limit` 上限同为 5，批次协议）。
+- 领到任务 → stdout 输出**单行** JSON `{"type":"tasks","tasks":[…],"expired":N,"stats":{…}}`（每条带 `remainingMs`，按截止时间升序，过期任务不计入）并退出 0——由外层命令链唤起会话生成、`bossclaw_agent_submit` 回填，然后**重新拉起本脚本**，循环。
+- 到总时限（默认 30 分钟）仍无任务 → 输出 `{"type":"idle","waitedMs":…}` 退出 0。
+- 桥不可用 / 记录失效 → stderr 输出 `{"type":"error","error":…}` 退出 2。
+- **任何输出都不含令牌**（token 只进请求头）。`--auto-reply` 为假 Agent 联调模式（回填固定内容，不生成真回复）。
+- 桥信息文件路径依次尝试：`BOSSCLAW_CONTROL_BRIDGE_FILE` → `<userData>/control-bridge.json` → `<tmpdir>/bossclaw-control-bridge.json`（端口占用时应用会自动顺延并把实际端口写进信息文件）。
+- 总时限按剩余时间收紧长轮询：`--max-wait 5000` 约 5 秒即 `idle`，不会拖到 55s 粒度。
+
+### ZCode 里的后台监听（连上本 MCP 后）
+
+1. `bossclaw_agent_wake { maxWaitMs? }` → 取后台命令，形如 `"D:\…\node.exe" "D:\…\mcp\bossclaw-mcp\bin\agent-wake.mjs" --max-wait 1800000`。
+2. 用 Bash 工具**后台运行**（`run_in_background`）。脚本退出时会带着输出唤醒会话，按输出分派：
+   - stdout `{"type":"tasks",…}` → 按 `remainingMs` 升序逐条生成并 `bossclaw_agent_submit`（答不了就 `bossclaw_agent_cancel`）→ **整批处理完**再重新拉起。先拉起会立刻重复领到同一批未回填任务，形成空转；
+   - stdout `{"type":"idle",…}` → 到总时限仍无任务，仍需在场就重新拉起；
+   - stderr `{"type":"error",…}`（退出码 2）→ 控制桥不可用：应用没在运行就 `bossclaw_app_start`；应用在运行但桥未开（**手动双击启动的安装版默认不带桥**）须经用户同意后 `bossclaw_app_start { force: true }`（会结束当前实例后带桥重启）。
+3. 同一时间只跑一个监听（单消费者）。停止在场 = 停掉后台命令；应用按「外部离线」处理，不会静默换用别的 AI 来源。

@@ -374,7 +374,7 @@ export default function Tasks() {
                       <Text type="secondary" style={{ fontSize: 12 }}>{t.stageLabel}</Text>
                     ) : null}
                   </div>
-                  <div className="task-row-actions">
+                  <div className="task-row-actions" data-agent-protected>
                     {meta ? (
                       <Tag color={meta.color} style={{ margin: 0, padding: '2px 10px', borderRadius: 999 }}>{meta.label}</Tag>
                     ) : null}

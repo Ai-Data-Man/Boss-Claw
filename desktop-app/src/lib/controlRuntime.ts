@@ -21,6 +21,8 @@ import { SAFETY_LIMITS, isLockedOut, effectiveDailyCap, enabledSentCount, cooldo
 import { analyzeJob } from '@/lib/bossclaw/matching';
 import { tailorForJob } from '@/lib/bossclaw/jobAssistant';
 import { buildProfile } from '@/lib/bossclaw/profile';
+import { resolveAiRoute } from '@/lib/bossclaw/aiRoute';
+import { listConversations, readConversation } from '@/lib/bossclaw/conversationRepo';
 import { mergeTargetLocationsWith, syncTargetLocationsOnStart } from '@/lib/bossclaw/targetLocationSync';
 import { buildDirectionPlan } from '@/lib/bossclaw/directions';
 import { createTasks } from '@/lib/bossclaw/tasks';
@@ -47,6 +49,7 @@ import {
   waitFor,
   waitForSelector,
   isDangerousAppControl,
+  hasProtectedAncestor,
   describeControlText,
 } from '@/lib/uiOps';
 import type { JobMeta, Profile, PendingItem, TaskRun, TaskStage, PendingStatus, DirectionPlan } from '@/lib/bossclaw/types';
@@ -85,6 +88,11 @@ const CONFIG_DENY = new Set([
   'singleJobValidationCompletedAt',
   'maxDailySent',
   'dailyTarget',
+  // 外部 Agent 接管（2026-12，F7/F8）：AI 来源模式与模型条目只能由使用者在应用内切换/编辑——
+  // 外部改写会把「接管开关」变成 agent 自己的开关，或换掉生成所用的模型
+  'jobAiMode',
+  'modelProfiles',
+  'activeProfileId',
 ]);
 
 /** agent 代答长轮询上限：agent 一次调用最多等这么久（避免客户端工具超时） */
@@ -147,7 +155,13 @@ function snapshotState(): Record<string, unknown> {
       return { available: true, mode: b.mode, tabs: (() => { try { return b.tabs(); } catch { return []; } })() };
     })(),
     settings: {
-      config: { ...cfg, model: { ...cfg.model, apiKey: maskKey(cfg.model?.apiKey) } },
+      // 模型条目的 Key 与主配置同口径脱敏（F7：/state 快照原本只脱敏 config.model.apiKey，
+      // modelProfiles[].apiKey 明文随状态返回）
+      config: {
+        ...cfg,
+        model: { ...cfg.model, apiKey: maskKey(cfg.model?.apiKey) },
+        modelProfiles: (cfg.modelProfiles || []).map((p: { apiKey?: string }) => ({ ...p, apiKey: maskKey(p.apiKey) })),
+      },
       safetyLimits: SAFETY_LIMITS,
     },
     data: {
@@ -164,7 +178,16 @@ function snapshotState(): Record<string, unknown> {
       chatLogs: { count: (rlogs.chatLogs || []).length, tail: (rlogs.chatLogs || []).slice(-20) },
     },
     schedule: { entries: sched.entries || [] },
-    autochat: { chatRunning: auto.chatRunning, activeChatId: auto.activeChatId, progress: auto.progress },
+    autochat: {
+      chatRunning: auto.chatRunning,
+      activeChatId: auto.activeChatId,
+      progress: auto.progress,
+      // 跟聊监听状态（外部接管需要知道监听是否在场，spec 7.1.10）
+      watchRunning: auto.watchRunning,
+      watchActiveId: auto.watchActiveId,
+    },
+    // AI 来源模式（只读展示；改写被 CONFIG_DENY 拦截，开关在 OpenClaw 页）
+    aiMode: { jobAiMode: cfg.jobAiMode === 'external' ? 'external' : 'api' },
     // agent 代答通道状态（只读，不刷新心跳）：online=false 时应用内 AI 无密钥一律走本地规则
     agentAnswer: agentAnswerStats(),
     engine: {
@@ -422,6 +445,12 @@ const handlers: Record<string, Handler> = {
   },
   aiTailorResume: async ({ job, greetingInstructions }) => {
     if (!job || typeof job !== 'object') return { applied: false, message: '缺少岗位对象 job' };
+    // 外部接管下的自锁防护（场景三，F33）：这两个动作的调用方就是唯一能回填的一方——
+    // external 路由会把生成转进代答队列，等待期内无人领取，必然超时后回落。
+    // 由使用者在应用内发起，外部领取任务后回填。resumeTailor 同理。
+    if (resolveAiRoute('tailor', useSettingsStore.getState().config.jobAiMode, useSettingsStore.getState().config.model) === 'external') {
+      return { applied: false, message: '接管模式下由外部发起定制简历会自锁：请让使用者在应用内发起，外部经 bossclaw_agent_tasks 领取任务并回填' };
+    }
     const cfg = useSettingsStore.getState().config;
     const data = useDataStore.getState();
     const out = await tailorForJob(
@@ -582,7 +611,9 @@ const handlers: Record<string, Handler> = {
     const el = queryInteractive(selector ? String(selector) : undefined, label ? String(label) : undefined, Number(index) || 0);
     if (!el) return { applied: false, message: `未命中可见元素${selector ? `：${selector}` : '（无候选）'}` };
     if (isDangerousAppControl(el)) {
-      return { applied: false, message: `拒绝点击应用界面高危控件（文本含投递/发送/批量/清空等语义）：${describeControlText(el).slice(0, 60)}；请在应用内手动操作` };
+      // 拒绝原因细分（QA 🟡）：受保护标记命中时如实说「标记」，不得误报为语义词表
+      const reason = hasProtectedAncestor(el) ? '受保护控件（data-agent-protected 标记）' : '高危控件（文本含投递/发送/批量/清空等语义）';
+      return { applied: false, message: `拒绝点击应用界面${reason}：${describeControlText(el).slice(0, 60)}；请在应用内手动操作` };
     }
     clickElement(el);
     return { applied: true, message: '已点击元素', previous: { selector: selector || null }, next: { clicked: true } };
@@ -605,7 +636,8 @@ const handlers: Record<string, Handler> = {
     const el = queryInteractive(targetSel, label ? String(label) : undefined, Number(index) || 0);
     if (!el) return { applied: false, message: `未命中输入框：${targetSel}` };
     if (isDangerousAppControl(el)) {
-      return { applied: false, message: `拒绝写入应用界面高危输入框：${describeControlText(el).slice(0, 60)}` };
+      const reason = hasProtectedAncestor(el) ? '受保护输入框（data-agent-protected 标记）' : '高危输入框（文本含投递/发送/批量/清空等语义）';
+      return { applied: false, message: `拒绝写入应用界面${reason}：${describeControlText(el).slice(0, 60)}` };
     }
     if (el.matches('[contenteditable]')) return { applied: false, message: 'contenteditable 聊天框请用 deliveryDraft' };
     const ok = typeInto(el, v);
@@ -627,7 +659,8 @@ const handlers: Record<string, Handler> = {
     const el = selector ? queryInteractive(String(selector)) : (document.activeElement as HTMLElement);
     if (!el) return { applied: false, message: '未命中可提交元素' };
     if (isDangerousAppControl(el)) {
-      return { applied: false, message: `拒绝提交应用界面高危控件：${describeControlText(el).slice(0, 60)}` };
+      const reason = hasProtectedAncestor(el) ? '受保护控件（data-agent-protected 标记）' : '高危控件（文本含投递/发送/批量/清空等语义）';
+      return { applied: false, message: `拒绝提交应用界面${reason}：${describeControlText(el).slice(0, 60)}` };
     }
     const ok = submitBy(el);
     return { applied: ok, message: ok ? '已提交表单' : '该元素不是可提交目标', next: { submitted: ok } };
@@ -890,6 +923,10 @@ const handlers: Record<string, Handler> = {
 
   resumeTailor: async ({ job, saveTo }) => {
     if (!job || typeof job !== 'object') return { applied: false, message: '缺少岗位对象 job（含 title/company/description 等）' };
+    // 外部接管下的自锁防护（场景三，F33；同 aiTailorResume）
+    if (resolveAiRoute('tailor', useSettingsStore.getState().config.jobAiMode, useSettingsStore.getState().config.model) === 'external') {
+      return { applied: false, message: '接管模式下由外部发起定制简历会自锁：请让使用者在应用内发起，外部经 bossclaw_agent_tasks 领取任务并回填' };
+    }
     const cfg = useSettingsStore.getState().config;
     const data = useDataStore.getState();
     const out = await tailorForJob(job as JobMeta, data.resumeText, data.profile, cfg.model, data.greetingPrompt || undefined);
@@ -950,6 +987,36 @@ const handlers: Record<string, Handler> = {
       applied: true,
       message: `已生成 ${tasks.length} 个任务进度卡片（不自动投递；保留 ${keptCollectRuns.length} 个采集任务）`,
       next: { count: tasks.length, keptCollectRuns: keptCollectRuns.length },
+    };
+  },
+
+  /**
+   * 会话列表（**只读**，外部 Agent 接管）：外部按会话读取跟聊往来的入口之一。
+   * 只回传元数据（键 / 公司 / 岗位 / 消息数 / 最近一条摘要），不含消息正文。
+   */
+  conversationList: async ({ limit, offset }) => {
+    const r = await listConversations({ limit: Number(limit) || 50, offset: Number(offset) || 0 });
+    if (!r || r.ok === false) return { applied: false, message: `会话列表读取失败：${r?.error || '未知错误'}` };
+    return {
+      applied: true,
+      message: `会话 ${r.conversations?.length ?? 0} / ${r.total ?? 0} 条（limit/offset 分页；正文用 conversationRead）`,
+      next: r,
+    };
+  },
+
+  /**
+   * 会话读取（**只读**，外部 Agent 接管）：按键 + 游标分页读单条会话的双方消息与事件。
+   * 正文按页返回（每页默认 50 条，上限 200）——外部续接时据此读完整往来。
+   */
+  conversationRead: async ({ key, cursor, limit }) => {
+    const k = String(key || '').trim();
+    if (!k) return { applied: false, message: '缺少 key（用 conversationList 获取）' };
+    const r = await readConversation({ key: k, cursor: Number(cursor) || 0, limit: Number(limit) || 50 });
+    if (!r || r.ok === false) return { applied: false, message: r?.error || '会话不存在' };
+    return {
+      applied: true,
+      message: `会话「${r.conversation?.conversation || k}」消息 ${r.conversation?.messages?.length ?? 0}/${r.conversation?.totalMessages ?? 0} 条（hasMore=${r.conversation?.hasMore ? 'true' : 'false'}）`,
+      next: r.conversation,
     };
   },
 

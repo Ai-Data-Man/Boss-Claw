@@ -1,6 +1,7 @@
 /**
  * 【主模块：OpenClaw】导航 key = 'openclaw'（本地 Python 服务桥接 / 状态控制面板）
  * 子模块：
+ * - 外部 Agent 接管卡（AI 来源模式开关 / 控制桥状态四态 / Agent 心跳与队列 / 跟聊监听 / 发送模式）
  * - 操作栏（刷新状态 / 启动 / 暂停 / 停止 / 查看日报 / 查看日志）
  * - 桥接状态卡（版本 / 运行中 / 解析器 pdftotext / 数据库路径等）
  * - 扫描版 PDF / 特殊字体 OCR（选择 PDF → 解析出文本）
@@ -8,16 +9,19 @@
  * - 桥接日志（logs 卡，可刷新）
  */
 import { useEffect, useRef, useState } from 'react';
-import { Button, Card, Space, Tag, Typography, message, Spin, Tooltip } from 'antd';
-import { ApiOutlined, PlayCircleOutlined, PauseCircleOutlined, StopOutlined, FileTextOutlined, UploadOutlined, CloseCircleFilled } from '@ant-design/icons';
+import { Button, Card, Space, Switch, Tag, Typography, message, Spin, Tooltip } from 'antd';
+import { ApiOutlined, PlayCircleOutlined, PauseCircleOutlined, StopOutlined, FileTextOutlined, UploadOutlined, CloseCircleFilled, RobotOutlined } from '@ant-design/icons';
 import { useAppStore } from '@/store/useAppStore';
-import { electronApi } from '@/lib/electronApi';
+import { useSettingsStore } from '@/store/useSettingsStore';
+import { useAutoChatStore } from '@/store/useAutoChatStore';
+import { agentAnswerStats } from '@/lib/bossclaw/agentAnswer';
+import { electronApi, type ControlBridgeStatus } from '@/lib/electronApi';
 
 const { Paragraph, Text } = Typography;
 const BRIDGE_PORT = 18765;
 const base = `http://127.0.0.1:${BRIDGE_PORT}`;
 
-export default function OpenClaw() {
+export default function OpenClaw({ isVisible = true }: { isVisible?: boolean }) {
   const [status, setStatus] = useState<any>(null);
   const [report, setReport] = useState('');
   const [logs, setLogs] = useState<any>(null);
@@ -26,6 +30,24 @@ export default function OpenClaw() {
   const [ocrFile, setOcrFile] = useState<File | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const setBridgeStatus = useAppStore((s) => s.setBridgeStatus);
+  // ===== 外部 Agent 接管（2026-12）：模式开关与桥/心跳状态 =====
+  const jobAiMode = useSettingsStore((s) => s.config.jobAiMode) === 'external' ? 'external' : 'api';
+  const setConfig = useSettingsStore((s) => s.setConfig);
+  const executionMode = useSettingsStore((s) => s.config.executionMode);
+  const watchRunning = useAutoChatStore((s) => s.watchRunning);
+  const [bridgeState, setBridgeState] = useState<ControlBridgeStatus>({ enabled: false, listening: false });
+  const [agentState, setAgentState] = useState(() => agentAnswerStats());
+
+  const refreshAgentState = () => setAgentState(agentAnswerStats());
+  const refreshBridge = async () => setBridgeState(await electronApi.bridge.controlStatus());
+  // 页面可见时每 5 秒刷新桥状态与代答状态；不可见时不轮询（数据是只读展示，不清扫）
+  useEffect(() => {
+    refreshBridge();
+    refreshAgentState();
+    if (!isVisible) return;
+    const timer = setInterval(() => { refreshBridge(); refreshAgentState(); }, 5000);
+    return () => clearInterval(timer);
+  }, [isVisible]);
 
   const call = async (route: string, method = 'GET', body?: any) => {
     // C-2：令牌经主进程 IPC 读取运行时随机令牌，改为请求头传递（不再硬编码 / 不走 URL query）
@@ -130,6 +152,53 @@ export default function OpenClaw() {
           {status?.ok ? <Tag color="green">已连接</Tag> : <Tag color="red">未连接</Tag>}
         </div>
       </div>
+
+      {/* ===== 外部 Agent 接管卡（2026-12）=====
+          开关只决定 AI 来源（跟聊回复与定制简历由谁生成），不改变任何发送/审批权限。 */}
+      <Card size="small" title={<span><RobotOutlined style={{ color: 'var(--brand)', marginRight: 6 }} />外部 Agent 接管</span>} style={{ marginBottom: 12 }}>
+        <Space direction="vertical" size={8} style={{ width: '100%' }}>
+          {/* 模式开关：外层容器带受保护标记（agent 不得经通用点击改写模式，I11） */}
+          <div data-agent-protected style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <Switch
+              checked={jobAiMode === 'external'}
+              onChange={(v) => {
+                setConfig({ jobAiMode: v ? 'external' : 'api' });
+                message.success(v ? '已切换为外部 Agent 生成（跟聊回复与定制简历）；切换会作废在途生成' : '已切换回 API 模型生成');
+              }}
+            />
+            <Text>{jobAiMode === 'external' ? '外部 Agent' : 'API 模型'}</Text>
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              开关只决定 AI 来源（跟聊回复 / 定制简历），不改变发送与审批权限；切换会作废在途生成。
+            </Text>
+          </div>
+          {/* 控制桥状态：四态如实呈现（未启用 / 硬禁用 / 未监听 / 信息文件失败） */}
+          {(() => {
+            if (!bridgeState.enabled && !bridgeState.hardDisabled) {
+              return <Text type="warning">控制桥未启用（默认关闭）：以 <Text code>BOSSCLAW_CONTROL=1</Text> 或 <Text code>--control-bridge</Text> 启动应用后，外部 Agent 才能接入。</Text>;
+            }
+            if (bridgeState.hardDisabled) {
+              return <Text type="warning">控制桥被显式关闭（{bridgeState.via || '--no-control-bridge / BOSSCLAW_CONTROL=0'}）：外部无法接入。须去掉该启动参数后重启。</Text>;
+            }
+            if (!bridgeState.listening) {
+              return <Text type="warning">控制桥已启用（{bridgeState.via}）但未能监听（端口被占且顺延失败）：外部无法接入。</Text>;
+            }
+            if (bridgeState.info && !bridgeState.info.ok) {
+              return <Text type="warning">控制桥已监听 127.0.0.1:{bridgeState.port}，但信息文件发布失败（{bridgeState.info.error || '未知错误'}）：外部 Agent 无法发现本桥。</Text>;
+            }
+            return <Text type="success">控制桥监听中：http://127.0.0.1:{bridgeState.port}（信息文件已发布，外部 Agent 可接入）</Text>;
+          })()}
+          {/* Agent 心跳与队列 / 跟聊监听 / 发送模式 */}
+          <Space wrap size={12}>
+            <Tag color={agentState.online ? 'green' : 'default'}>
+              外部 Agent {agentState.online ? `在线（${Math.round((agentState.lastSeenAgoMs ?? 0) / 1000)}s 前领取）` : '离线'}
+            </Tag>
+            <Tag>队列挂起 {agentState.pending}</Tag>
+            <Tag color={watchRunning ? 'processing' : 'default'}>跟聊监听{watchRunning ? '中' : '停止'}</Tag>
+            <Tag color={executionMode === 'auto' ? 'purple' : 'blue'}>发送模式：{executionMode === 'auto' ? '全自动' : '人工确认'}</Tag>
+            <Button size="small" onClick={() => { refreshBridge(); refreshAgentState(); }}>刷新</Button>
+          </Space>
+        </Space>
+      </Card>
 
       {/* 审查 #112：原 `className="mb-12"` 是死类（index.css 从未定义 → 静默无间距效果）。
           本页其余间距/字号一律走内联 style，此处保持一致显式写出。 */}

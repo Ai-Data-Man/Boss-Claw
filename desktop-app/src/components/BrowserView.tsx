@@ -1253,6 +1253,7 @@ function BrowserViewImpl({ defaultPlatform = 'boss', onNavigate, onJoinTask, onJ
             type={autoAssist ? 'primary' : 'default'}
             icon={<ThunderboltOutlined />}
             onClick={() => setAutoAssist(!autoAssist)}
+            data-agent-protected
           >
             {autoAssist ? '暂停投递' : '开始投递'}
           </Button>

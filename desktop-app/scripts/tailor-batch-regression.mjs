@@ -73,7 +73,11 @@ try {
   const stored = new Map([['bossclaw-tailor-history-v1', '旧历史']]);
   const backups = [];
   globalThis.localStorage = { getItem: (key) => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: (key) => stored.delete(key) };
-  globalThis.window = { electron: { backupWrite: async (text) => { backups.push(JSON.parse(text)); return { ok: true }; } } };
+  globalThis.window = { electron: {
+    backupWrite: async (text) => { backups.push(JSON.parse(text)); return { ok: true }; },
+    // 会话记录快照（2026-12 外部接管接入 localBackup）：桩一个空快照（skipped=0），备份照写
+    conversationExport: async () => ({ ok: true, text: JSON.stringify({ version: 1, exportedAt: 1, conversations: [] }), skipped: 0 }),
+  } };
   assert.equal((await writeLocalBackup(true)).wrote, true);
   assert.equal((await writeLocalBackup()).wrote, false);
   stored.set('bossclaw-tailor-history-v1', '新历史');

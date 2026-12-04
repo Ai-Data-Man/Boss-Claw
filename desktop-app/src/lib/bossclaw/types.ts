@@ -294,6 +294,15 @@ export interface AppConfig {
   modelProfiles: ModelProfile[];
   /** 当前激活的模型条目 id（不保证一定命中 —— 命中失败时由 store 回落到第一条） */
   activeProfileId: string;
+  /**
+   * AI 来源模式（2026-12 外部 Agent 接管）：
+   *   'api'     —— 现状：有 Key 直连模型，无 Key 走代答降级链（跟聊/定制简历在入口本地回落）；
+   *   'external'—— 外部 Agent 接管：跟聊回复与定制简历的外部生成（有无 Key 均转代答队列），
+   *                岗位分析与画像在有 Key 时仍走 Key、无 Key 时直接本地规则。
+   * 只决定生成来源，不改变任何发送/审批权限（executionMode 与安全引擎不受它影响）。
+   * 在 CONFIG_DENY 名单内：外部不可经 patchConfig 改写；开关只在 OpenClaw 页手动切换。
+   */
+  jobAiMode: 'api' | 'external';
 }
 
 export interface ProfileFacts {

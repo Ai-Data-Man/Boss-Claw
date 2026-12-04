@@ -3107,7 +3107,7 @@ export default function Workbench() {
                   </Text>
                 </div>
                 {activeItem.error && <div className="job-error">⚠ {activeItem.error}</div>}
-                <div className="delivery-task-actions delivery-task-actions--single">
+                <div className="delivery-task-actions delivery-task-actions--single" data-agent-protected>
                   <Button size="small" icon={<EyeOutlined />} onClick={() => activeItem.job?.url && webviewApi.current?.openInNewTab(activeItem.job.url, activeItem.job?.title)}>打开岗位</Button>
                   <span className="action-spacer" />
                   <Button
@@ -3149,7 +3149,7 @@ export default function Workbench() {
                 <span className="wb-ignored-toggle__knob" />
               </span>
             </button>
-            <div className="wb-filter-toolbar__right">
+            <div className="wb-filter-toolbar__right" data-agent-protected>
               <Button size="small" type="primary" icon={<ThunderboltOutlined />} onClick={onOneClickDeliver} disabled={!deliverableCount || running} title={running ? '投递引擎已在运行' : '把队列里已确认的岗位立刻开始投递（与右侧「开始投递」同一引擎开关）'}>一键投递</Button>
               <Button size="small" icon={<CheckOutlined />} onClick={onApproveAll}>批量确认</Button>
               <Button size="small" onClick={onRejectAll}>全部忽略</Button>
@@ -3352,7 +3352,7 @@ export default function Workbench() {
                       {isPending ? (
                         // ===== 待确认：唯一可「确认沟通」的态（无招呼语会被 onApprove 拒绝）=====
                         <>
-                          <div className="job-actions-right">
+                          <div className="job-actions-right" data-agent-protected>
                             <Button size="small" type="primary" icon={<CheckOutlined />} onClick={() => onApprove(p.id)}>确认沟通</Button>
                           </div>
                           <div className="job-actions-left">

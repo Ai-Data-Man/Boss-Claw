@@ -76,8 +76,12 @@ export const runtimeTools = [
           { alreadyRunning: true, processes: before.processes }
         );
       }
+      let killed = 0;
       if (before.processes.length && args.force) {
-        for (const p of before.processes) await killTree(p.pid);
+        for (const p of before.processes) {
+          await killTree(p.pid);
+          killed += 1;
+        }
         await sleep(1200);
       }
 
@@ -96,7 +100,12 @@ export const runtimeTools = [
       // 否则后续 probePort/日志会对着一个不存在的 pid 忙活，而真正的原因（路径不对/无权限）被吞掉。
       const spawned = await waitForSpawn(child);
       if (!spawned.ok) {
-        return fail(`启动失败：无法创建进程（${spawned.error}）。可执行文件：${exePath}`);
+        // force 路径上旧实例已被结束：必须如实说明应用此刻是停止状态，不能只报一句「启动失败」
+        return fail(
+          (killed ? `已结束原有 ${killed} 个 BossClaw 进程，但新实例未能启动——应用当前处于停止状态。` : '') +
+            `启动失败：无法创建进程（${spawned.error}）。可执行文件：${exePath}` +
+            (killed ? '。请手动启动应用，或排除原因后重试 bossclaw_app_start。' : '')
+        );
       }
 
       const waitSec = Math.min(Math.max(Number(args.waitSec) || 8, 1), 60);

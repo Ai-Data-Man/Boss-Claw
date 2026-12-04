@@ -51,6 +51,51 @@ export interface AgentAnswerTask {
   attempt: number;
   /** 完整提示词（system + user），agent 需据此作答 */
   messages: AgentAnswerTaskMessage[];
+  /**
+   * 外部接管标记（2026-12）：true = 本次生成来自「外部 Agent 接管」模式（有无 Key 均入队）；
+   * false/缺省 = 既有的无 Key 代答链。文案与超时口径按它区分。
+   */
+  external?: boolean;
+  /**
+   * 岗位/会话引用（外部接管的任务必带）：外部 Agent 渲染任务时据此深读上下文（appDataFull）。
+   * 来自唯一来源 jobRefOfJob；跟聊路径在其上补会话名与队列条目 id。
+   */
+  jobRef?: AgentAnswerJobRef;
+  /**
+   * 入队时的模式代数（外部接管的任务必带）。模式切换时代数加一：
+   * 带旧代数的调用不再入队；带旧代数的任务回填被拒（第二道拒绝，除取消之外）。
+   * 不带该字段的既有代答任务（模拟面试等，F57）不参与模式作废，保持在途。
+   */
+  modeEpoch?: number;
+}
+
+/** 岗位/会话引用（jobRefOfJob 为唯一构造来源，字段均可选、均为字符串）。 */
+export interface AgentAnswerJobRef {
+  platform?: string;
+  /** 会话名（跟聊路径补；岗位引用本身不带） */
+  conversation?: string;
+  company?: string;
+  jobTitle?: string;
+  /** 工作台队列条目 id（跟聊路径补） */
+  pendingId?: string;
+  /** 平台岗位 id（BOSS jobId 等） */
+  platformJobId?: string;
+}
+
+/** 岗位引用的唯一来源：从岗位元数据派生，调用方不得各自拼装。 */
+export function jobRefOfJob(job: { platform?: string; company?: string; title?: string; jobId?: string } | null | undefined): AgentAnswerJobRef {
+  const j = job || {} as Record<string, unknown>;
+  const val = (v: unknown): string | undefined => {
+    const s = String(v ?? '').trim();
+    return s || undefined;
+  };
+  const ref: AgentAnswerJobRef = {
+    platform: val(j.platform),
+    company: val(j.company),
+    jobTitle: val(j.title),
+    platformJobId: val(j.jobId),
+  };
+  return Object.fromEntries(Object.entries(ref).filter(([, v]) => v !== undefined)) as AgentAnswerJobRef;
 }
 
 export interface AgentAnswerStats {
@@ -125,9 +170,46 @@ function sweepExpired(now = Date.now()): void {
     if (entry.timer) clearTimeout(entry.timer);
     timeoutCount += 1;
     pushEvent(`代答超时（${entry.task.purpose}）：${id}`);
-    // 用户可见文案同上方口径：不提代答通道，只说「等待超时 + 已回落本地规则」
-    entry.reject(new AgentAnswerError('AI_AGENT_TIMEOUT', `AI 生成等待超时（${entry.task.purpose}），已回落本地规则`, { id }));
+    if (entry.task.external) {
+      // 接管模式：如实归因外部 Agent，不引导去配 Key
+      entry.reject(new AgentAnswerError('AI_AGENT_TIMEOUT', `外部 Agent 等待超时（${entry.task.purpose}），本次未由外部生成。`, { id }));
+    } else {
+      // 用户可见文案同上方口径：不提代答通道，只说「等待超时 + 已回落本地规则」
+      entry.reject(new AgentAnswerError('AI_AGENT_TIMEOUT', `AI 生成等待超时（${entry.task.purpose}），已回落本地规则`, { id }));
+    }
   }
+}
+
+// ===== 模式代数（外部 Agent 接管，2026-12）=====
+// 代数在 `jobAiMode` 变化时加一；「入队时记代数 → 之后比对」是作废机制的三道拦截之一
+// （入队前拒绝、迟到回填拒绝、调用方在交付前比对）。作废只针对带 modeEpoch 的任务：
+// 不带该字段的既有代答任务（无 Key 的模拟面试等共用同一队列，F57）保持在途，不受求职模式切换影响。
+let modeEpoch = 0;
+
+/** 当前模式代数（生成入口在开始时记下、随子调用传递、之后与之比对）。 */
+export function agentModeEpoch(): number {
+  return modeEpoch;
+}
+
+/**
+ * 模式切换作废：代数加一，取消在途的**求职代答任务**（带 modeEpoch 者）。
+ * 返回作废后的代数。由 aiRoute.ts::installAiModeGuard 在 jobAiMode 变化时调用；
+ * 不带 modeEpoch 的任务（模拟面试等，F57）保持在途不动。
+ */
+export function invalidateAgentAnswers(reason: string): number {
+  modeEpoch += 1;
+  let invalidated = 0;
+  for (const [id, entry] of [...pendingTasks]) {
+    if (entry.task.modeEpoch == null) continue;
+    pendingTasks.delete(id);
+    if (entry.timer) clearTimeout(entry.timer);
+    invalidated += 1;
+    cancelledCount += 1;
+    pushEvent(`任务作废（${entry.task.purpose}）：${id}（${reason}）`);
+    entry.reject(new AgentAnswerError('AI_AGENT_CANCELLED', `${reason}，本次生成不生效。`, { id }));
+  }
+  if (invalidated) pushEvent(`模式切换：作废 ${invalidated} 个在途任务（共 ${pendingTasks.size} 个保持在途）`);
+  return modeEpoch;
 }
 
 /**
@@ -141,13 +223,33 @@ export function requestAgentAnswer(input: {
   maxTokens?: number;
   timeoutMs?: number;
   attempt?: number;
+  /** 外部接管标记（文案与超时口径区分）；缺省 = 既有无 Key 代答链 */
+  external?: boolean;
+  jobRef?: AgentAnswerJobRef;
+  /** 入队时的模式代数：与当前代数不一致时立即以 AI_AGENT_CANCELLED 拒绝，不入队、不计入在线判定 */
+  modeEpoch?: number;
 }): Promise<string> {
   const now = Date.now();
   sweepExpired(now);
 
+  // 模式切换后的旧流程不再派生新任务（第一道拦截：入队前比对代数）
+  if (input.modeEpoch != null && input.modeEpoch !== modeEpoch) {
+    cancelledCount += 1;
+    pushEvent('模式已切换，旧流程的任务不再入队');
+    return Promise.reject(
+      new AgentAnswerError('AI_AGENT_CANCELLED', 'AI 来源模式已切换，本次生成已作废。', { staleEpoch: input.modeEpoch, currentEpoch: modeEpoch })
+    );
+  }
+
   if (!isAgentOnline(now)) {
     unavailableCount += 1;
-    pushEvent('无 agent 在线，直接回落本地规则');
+    pushEvent(input.external ? '外部 Agent 不在线，未由外部生成' : '无 agent 在线，直接回落本地规则');
+    if (input.external) {
+      // 接管模式：如实归因外部 Agent，不引导去配 Key（有 Key 也不会直连）
+      return Promise.reject(
+        new AgentAnswerError('AI_AGENT_UNAVAILABLE', '外部 Agent 未在线（90 秒内没有领取任务），本次未由外部生成。')
+      );
+    }
     // 用户可见文案：只说明「未配置大模型 + 已用本地规则 + 去哪里配置」。
     // 不带任何 MCP / 代答通道字样 —— 普通用户不需要知道代答协议的存在。
     return Promise.reject(
@@ -169,6 +271,9 @@ export function requestAgentAnswer(input: {
     deadlineAt: now + waitMs,
     attempt: Number(input.attempt) || 1,
     messages: (input.messages || []).map((m) => ({ role: String(m.role || 'user'), content: String(m.content ?? '') })),
+    external: Boolean(input.external) || undefined,
+    jobRef: input.jobRef,
+    modeEpoch: input.modeEpoch,
   };
 
   pushEvent(`派发代答任务 ${id}（${task.purpose}${task.attempt > 1 ? ` · 第 ${task.attempt} 次` : ''}）`);
@@ -238,6 +343,14 @@ export function submitAgentAnswer(id: string, content: string): { applied: boole
       remaining: pendingTasks.size,
     };
   }
+  // 模式切换的第二道拒绝：带旧代数的任务即使仍在队列里，回填也不生效（不解析、不计入已回答）
+  if (entry.task.modeEpoch != null && entry.task.modeEpoch !== modeEpoch) {
+    pendingTasks.delete(taskId);
+    cancelledCount += 1;
+    pushEvent(`任务已因模式切换作废，回填被拒（${taskId}）`);
+    entry.reject(new AgentAnswerError('AI_AGENT_CANCELLED', '任务已因模式切换作废，本次生成不生效。', { id: taskId, staleEpoch: entry.task.modeEpoch, currentEpoch: modeEpoch }));
+    return { applied: false, message: `任务已因模式切换作废：${taskId}`, remaining: pendingTasks.size };
+  }
 
   pendingTasks.delete(taskId);
   answeredCount += 1;
@@ -261,7 +374,9 @@ export function cancelAgentAnswer(id: string, reason?: string): { applied: boole
   const why = String(reason || '').trim();
   pushEvent(`agent 放弃代答 ${taskId}${why ? `（${why}）` : ''}`);
   entry.reject(
-    new AgentAnswerError('AI_AGENT_CANCELLED', `AI 生成已取消（${entry.task.purpose}）${why ? `：${why}` : ''}；已使用本地规则生成。`, {
+    new AgentAnswerError('AI_AGENT_CANCELLED', entry.task.external
+      ? `外部 Agent 已放弃本次生成（${entry.task.purpose}）${why ? `：${why}` : ''}，本次未回复。`
+      : `AI 生成已取消（${entry.task.purpose}）${why ? `：${why}` : ''}；已使用本地规则生成。`, {
       id: taskId,
     })
   );

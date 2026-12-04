@@ -70,6 +70,13 @@ export interface PrepareContextOptions {
   /** 用途标签（日志 / 缓存展示） */
   purpose?: string;
   /**
+   * 外部接管路由标记（2026-12）：调用方处于接管且无 Key 时传 'external'，
+   * 提炼调用同样改走代答队列（全链同源）；有 Key 或关闭模式时不传（走 Key / 既有链路）。
+   */
+  route?: 'external';
+  /** 入队时的模式代数：模式切换后的提炼任务不再入队、作废错误穿出（见 llm.ts::assertModeEpoch） */
+  modeEpoch?: number;
+  /**
    * 'extract'（默认）：逐片提炼要点后合并；
    * 'transform'：逐片执行 `instruction` 变换（如「整理成工整简历正文」）后按序拼接——
    *   适用于**要求保真、不能压缩成要点**的任务（简历整理），此时分片等价于「分段处理再拼接」。
@@ -186,7 +193,7 @@ export async function prepareContextText(
         const raw = await cachedCallModel(
           messages,
           model,
-          { jsonMode: false, temperature: 0.1, maxTokens: perChunkOutput, timeoutMs: 60000 },
+          { jsonMode: false, temperature: 0.1, maxTokens: perChunkOutput, timeoutMs: 60000, route: opts.route, modeEpoch: opts.modeEpoch },
           { scope: opts.cacheScope },
         );
         const out = String(raw || '').trim();

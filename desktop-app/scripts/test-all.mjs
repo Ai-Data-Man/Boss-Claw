@@ -38,6 +38,11 @@ const SUITES = [
   'settings-provider-regression.mjs',
   // P1-4：HR 回复提醒 —— 会话聚合 / 两层开关 / 拒绝文案 / 点击回传接线
   'notify-reply-regression.mjs',
+  // 外部 Agent 接管（2026-12）：路由矩阵 / 代数作废 / 停止信号 / 不可用处置与延迟重试 /
+  // 护栏（界面通道与网页发送拦截，真实组件与真实 DOM 在 Electron 页面部分）/ 岗位匹配 / 会话身份
+  'agent-mode-regression.mjs',
+  // 外部 Agent 接管（提交 3）：会话记录——窗口头定位 / 数量绑定 / 事件 / 分页 / 导出导入 / 清空挂起 / 备份故障注入
+  'conversation-store-regression.mjs',
   // P1-5 A 层：企业工商字段解析（多排版 / 金额与日期归一 / 噪声黑名单 / 只提示不评级）
   'company-biz-regression.mjs',
   // P1-5 B/C 层：负面信号（中性词共现规则）+ AI 评级（无来源依据必须丢弃）

@@ -60,11 +60,11 @@ function resolveEnablement() {
   const flagOn = argv.includes('--control-bridge') || argv.includes('--bossclaw-control');
   const flagOff = argv.includes('--no-control-bridge') || argv.includes('--bossclaw-no-control');
 
-  if (flagOff) return { enabled: false, via: 'CLI 显式关闭（--no-control-bridge）' };
-  if (envOff) return { enabled: false, via: '环境变量显式关闭（BOSSCLAW_CONTROL=0）' };
-  if (flagOn) return { enabled: true, via: 'CLI 开关 --control-bridge' };
-  if (envOn) return { enabled: true, via: '环境变量 BOSSCLAW_CONTROL' };
-  return { enabled: false, via: '未开启（默认关闭）' };
+  if (flagOff) return { enabled: false, via: 'CLI 显式关闭（--no-control-bridge）', hardDisabled: true };
+  if (envOff) return { enabled: false, via: '环境变量显式关闭（BOSSCLAW_CONTROL=0）', hardDisabled: true };
+  if (flagOn) return { enabled: true, via: 'CLI 开关 --control-bridge', hardDisabled: false };
+  if (envOn) return { enabled: true, via: '环境变量 BOSSCLAW_CONTROL', hardDisabled: false };
+  return { enabled: false, via: '未开启（默认关闭）', hardDisabled: false };
 }
 
 function b64(v) {
@@ -75,16 +75,22 @@ function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
+    let overflow = false;
     req.on('data', (c) => {
       size += c.length;
       if (size > MAX_BODY) {
-        reject(new Error('请求体过大'));
-        req.destroy();
+        // 超限不再直接断连（QA 🟡）：客户端只会看到 ECONNRESET 而拿不到错误。丢弃后续内容，
+        // 等 end 后统一回 413，让调用方（/action）能以 JSON 告知原因。
+        overflow = true;
+        chunks.length = 0;
         return;
       }
-      chunks.push(c);
+      if (!overflow) chunks.push(c);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('end', () => {
+      if (overflow) reject(Object.assign(new Error(`请求体过大（上限 ${MAX_BODY} 字节）`), { code: 'BODY_TOO_LARGE' }));
+      else resolve(Buffer.concat(chunks).toString('utf8'));
+    });
     req.on('error', reject);
   });
 }
@@ -285,7 +291,13 @@ function startControlBridge({ app, getWindow, log = () => {} }) {
       // ===== 单向链路：仅外部 agent 经 MCP 调用 /action、/state 操作应用（无 app→agent 通道）=====
 
       if (route === '/action' && req.method === 'POST') {
-        const raw = await readBody(req);
+        let raw;
+        try {
+          raw = await readBody(req);
+        } catch (e) {
+          // 超限（或读体失败）如实回 4xx，不留给外层 500
+          return sendJson(413, { ok: false, error: String(e?.message || e) });
+        }
         let body;
         try {
           body = raw ? JSON.parse(raw) : {};
@@ -317,6 +329,9 @@ function startControlBridge({ app, getWindow, log = () => {} }) {
   // 否则第二个实例的桥会整个不可用（旧实现固定端口，遇 EADDRINUSE 只打日志）。
   server.on('error', (e) => log('warn', 'control bridge server error', { error: String(e?.message || e), code: e?.code }));
 
+  // 信息文件发布结果（成功与失败都记，不含令牌）—— status() 如实上报给页面（2026-12）
+  let infoResult = { ok: false, file: null, error: null };
+
   function writeInfo(port) {
     const info = {
       port,
@@ -328,7 +343,9 @@ function startControlBridge({ app, getWindow, log = () => {} }) {
     };
     try {
       fs.writeFileSync(infoFile, JSON.stringify(info, null, 2), { encoding: 'utf8', mode: 0o600 });
+      infoResult = { ok: true, file: infoFile, error: null };
     } catch (e) {
+      infoResult = { ok: false, file: infoFile, error: String(e?.message || e) };
       console.error('[control-bridge] 写 info 文件失败：', e?.message || e);
     }
     return info;
@@ -373,6 +390,15 @@ function startControlBridge({ app, getWindow, log = () => {} }) {
     /** 是否真正监听成功（端口回退失败时为 false，调用方据此判定通道不可用） */
     isListening() {
       return listening;
+    },
+    /** 桥状态（只读，不含令牌）：开启判定 + 监听 + 实际端口 + 信息文件发布结果（2026-12，页面卡片用） */
+    status() {
+      return {
+        ...enablement,
+        listening,
+        port: listening ? boundPort : null,
+        info: infoResult,
+      };
     },
     stop() {
       // M-5：置停止标志 + 清除重试定时器 —— 原实现只 server.close()，端口占用时的重试回调

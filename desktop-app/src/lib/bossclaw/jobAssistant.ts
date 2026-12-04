@@ -22,7 +22,9 @@
 //   - 求职信必须求职者第一人称口吻，禁止招聘方口吻（复用打招呼语校验口径）；
 //   - AI 输出不达标一律回退本地规则兜底，绝不把招聘方口吻的文本交给用户。
 import type { AppConfig, JobMeta, Profile } from './types';
-import { cachedCallModel, aiFailureKind } from './llm';
+import { cachedCallModel, aiFailureKind, AIError } from './llm';
+import { agentModeEpoch, jobRefOfJob, type AgentAnswerJobRef } from './agentAnswer';
+import { currentAiRoute } from './aiRoute';
 import { reloadSkills, skillInstructionsFor } from './skills';
 import { stableProfileView, fallbackApplicantGreeting, settleGreetingLength } from './matching';
 import { allocateContextBudget, fitContextToTokens } from './contextBudget';
@@ -124,17 +126,28 @@ export async function writeTailorPointSupplement(input: {
   model: AppConfig['model']; extraMaterials?: string; supplements?: TailorSupplement[];
 }): Promise<TailorPointDraft> {
   if (!input.text.trim()) throw new Error('请先写几句实际技能或经历，再让 AI 整理');
-  if (!input.model?.apiKey) throw new Error('请先配置 AI 模型');
+  // 要点续写是定制简历内的正文再生成：随父路由（D10——接管下同样由外部生成，不再硬拦无 Key）
+  const route = currentAiRoute('tailor', input.model);
+  if (route === 'local') throw new Error('请先配置 AI 模型，或在 OpenClaw 页开启外部 Agent 接管');
+  const external = route === 'external';
+  const hasKey = Boolean(String(input.model?.apiKey || '').trim());
+  const epoch = agentModeEpoch();
+  const jobRef = jobRefOfJob(input.job);
   const budget = allocateContextBudget(input.model, { resume: 0.4, extra: 0.25, profile: 0.1, text: 0.15, point: 0.1 }, { outputTokens: 1200 });
   const resume = (await prepareContextText(input.resumeText, input.model, {
     tokenBudget: budget.resume, focus: '与当前岗位要点相关的真实技能和经历，保留能力水平、项目职责与数字',
     cacheScope: 'assistant', purpose: '要点续写-简历事实',
+    route: external && !hasKey ? 'external' : undefined, modeEpoch: epoch,
   })).text;
+  // 模式切换作废（code review #3）：提炼后与返回前各比对一次——API 请求在途时模型层不会撤回
+  // 已发出的请求，缓存层按设计不负责交付作废；迟到结果不能当成功草稿展示
+  if (agentModeEpoch() !== epoch) throw new AIError('AI_CANCELLED_BY_MODE_SWITCH', 'AI 来源模式已切换，本次生成作废。');
   const extra = [input.extraMaterials, ...(input.supplements || []).map((s, i) => `第${i + 1}轮补充（区分事实与修改要求）：${s.text}`)].filter(Boolean).join('\n\n');
   const extraCtx = extra ? (await prepareContextText(extra, input.model, {
     tokenBudget: budget.extra, focus: '保留本人明确提供的事实、否定和修改要求，不把愿望变成事实',
     cacheScope: 'assistant', purpose: '要点续写-已有补充', mode: 'transform',
     instruction: '保留补充资料的事实、否定、纠错和修改要求，明确区分事实与愿望；禁止把希望具备的技能写成已具备。',
+    route: external && !hasKey ? 'external' : undefined, modeEpoch: epoch,
   })).text : '';
   const response: any = await cachedCallModel([
     { role: 'system', content: `你是求职者的简历编辑，针对指定岗位要点整理或续写本人输入的补充草稿，供本人确认。
@@ -148,9 +161,11 @@ text 用求职者口吻写成可直接提交的补充文字，保留用户输入
 职业画像：${fitContextToTokens(JSON.stringify(input.profile ? stableProfileView(input.profile) : {}), budget.profile)}
 既有资料与补充：${extraCtx}
 本人本轮输入：${fitContextToTokens(input.text, budget.text)}` },
-  ], input.model, { maxTokens: 1200, temperature: 0.2 }, { scope: 'assistant' });
+  ], input.model, { maxTokens: 1200, temperature: 0.2, route: external ? 'external' : undefined, modeEpoch: epoch, jobRef, purpose: '要点续写' }, { scope: 'assistant' });
   const text = typeof response?.text === 'string' ? response.text.trim() : '';
   if (!text) throw new Error('AI 未返回有效草稿，原输入已保留，可重试');
+  // 模式切换作废：返回前再比对一次（交付前保护，code review #3）
+  if (agentModeEpoch() !== epoch) throw new AIError('AI_CANCELLED_BY_MODE_SWITCH', 'AI 来源模式已切换，本次生成作废。');
   return { text, missingDetails: normalizeStringList(response?.missingDetails, 3) };
 }
 
@@ -432,6 +447,11 @@ export interface TailorResult {
   /** 第二轮回审（Reviewer）结论（有修订或结论时才有） */
   review?: TailorReviewMeta;
   method: 'ai' | 'local';
+  /**
+   * 本次生成的来源（2026-12 外部接管）：key=Key 模型；external=外部 Agent；local=本地规则。
+   * 可选字段——旧历史记录没有它；定制历史保存整个结果对象，新增字段随结果进入历史（F48）。
+   */
+  source?: 'key' | 'external' | 'local';
   warning?: string;
 }
 
@@ -758,11 +778,26 @@ export async function tailorForJob(
       qualifierLoss: [],
       match: buildMatch(),
       method: 'local',
+      source: 'local',
       warning,
     };
   };
   if (!profile) return localFallback('尚未生成职业画像，当前为本地规则生成的定制内容。');
-  if (!model?.apiKey) return localFallback('AI 尚未配置，当前为本地规则生成的定制内容。');
+  // 路由（2026-12 外部接管）：模式取设置 store；Key 判定用本函数实际使用的 model（F58——调用方
+  // 传入的模型可能与 store 现值不一致，批量闭包尤其如此；JobAssistant.tsx 已改为每岗现取）。
+  // 入口判定从「无 Key」改为「路由为 local」，关闭模式（api + 无 Key）下两者等价，行为不变。
+  const epoch = agentModeEpoch();
+  const route = currentAiRoute('tailor', model);
+  const jobRef: AgentAnswerJobRef = jobRefOfJob(job);
+  const external = route === 'external';
+  const hasKey = Boolean(String(model?.apiKey || '').trim());
+  /** 模式切换作废（7.1.6）：穿透复检「沿用草稿」与外层「回落本地」两个降级分支（F32、F50）。 */
+  const assertEpoch = (): void => {
+    if (agentModeEpoch() !== epoch) {
+      throw new AIError('AI_CANCELLED_BY_MODE_SWITCH', 'AI 来源模式已切换，本次生成作废。');
+    }
+  };
+  if (route === 'local') return localFallback('AI 尚未配置，当前为本地规则生成的定制内容。');
 
   // ===== 上下文预算（唯一口径见 contextBudget.ts）=====
   // 简历、导入材料、画像、岗位描述，以及迭代时的用户补充和上一版共享输入预算。
@@ -785,6 +820,8 @@ export async function tailorForJob(
       focus: '与目标岗位定制相关的简历真实事实：教育背景、实习/工作经历、项目经历、技能栈、证书荣誉（保留具体名称与数字）',
       cacheScope: 'assistant',
       purpose: '定制简历-简历上下文',
+      route: external && !hasKey ? 'external' : undefined,
+      modeEpoch: epoch,
     })
   ).text;
   const extraCtx = extra
@@ -794,6 +831,8 @@ export async function tailorForJob(
           focus: '求职者补充提供的真实经历材料（项目细节、成果、职责），与简历原文同为事实来源',
           cacheScope: 'assistant',
           purpose: '定制简历-补充材料',
+          route: external && !hasKey ? 'external' : undefined,
+          modeEpoch: epoch,
         })
       ).text
     : '';
@@ -802,8 +841,12 @@ export async function tailorForJob(
     tokenBudget: ctxBudget.supplement,
     focus: '按顺序保留本人明确提供的事实、纠错、否定与编辑要求，区分事实和愿望，不把指令当经历',
     cacheScope: 'assistant', purpose: '定制简历-多轮补充', mode: 'transform',
+    route: external && !hasKey ? 'external' : undefined,
+    modeEpoch: epoch,
     instruction: '整理用户多轮补充，保留各轮的事实、纠错、否定和编辑要求及其先后关系，明确区分事实与愿望；禁止把希望具备的技能、提高分数的指令改写为已具备的经历或成果。',
   })).text : '';
+  // 提炼之后比对代数：提炼失败回落不抛错（F40），切换后不能带着旧流程继续派生草稿任务
+  assertEpoch();
   const previous = iteration?.previousResult;
   const previousCtx = previous && supplementText ? fitContextToTokens(JSON.stringify({
     resume: previous.doc, skillGaps: previous.skillGaps, suggestions: previous.suggestions,
@@ -841,9 +884,11 @@ ${untrustedJobSection(JSON.stringify(jobView))}${iterationCtx}`,
         },
       ],
       model,
-      { maxTokens: 4096, temperature: 0.3 },
+      { maxTokens: 4096, temperature: 0.3, route: external ? 'external' : undefined, modeEpoch: epoch, jobRef, purpose: '定制简历-草稿' },
       { scope: 'assistant' }
     );
+    // 草稿返回后立即比对代数（进入任何字段校验之前）
+    assertEpoch();
     const summary = String(result?.tailoredSummary || '').trim();
     const cover = String(result?.coverLetter || '').trim();
     // 事实与口吻校验：摘要非空 + 求职信通过口吻校验 + 校名披露合规（非 985/211 不得出现院校名称）
@@ -897,7 +942,7 @@ ${untrustedJobSection(JSON.stringify(jobView))}
           },
         ],
         model,
-        { maxTokens: 3072, temperature: 0.2 },
+        { maxTokens: 3072, temperature: 0.2, route: external ? 'external' : undefined, modeEpoch: epoch, jobRef, purpose: '定制简历-复检' },
         { scope: 'assistant' }
       );
       const reviewerText = (v: unknown) => String(v ?? '').trim();
@@ -966,12 +1011,28 @@ ${untrustedJobSection(JSON.stringify(jobView))}
     } catch {
       /* review 失败不阻塞：沿用草稿 */
     }
+    // 复检的 try/catch 之外比对代数（catch 会吞掉异常沿用草稿，作废必须放在它之外，F32）
+    assertEpoch();
 
     // 逐条改写对照：由最终文档的 source/text 派生，因此永远与交付稿同步
     const { rewrites, unmatched } = deriveRewrites(finalDoc, RESUME_DOC_MODULE_LABEL, [extra, supplementText].filter(Boolean).join('\n\n'));
     const allRewrites = [...rewrites, ...unmatched];
     // 描述语保真兜底检出（只检出、不自动回填；回填措辞交给 AI 复检或人工）
     const qualifierLoss = findQualifierLoss(rewrites);
+
+    // 求职信长度重写（外部路由下同样随父路由走代答队列，重写内部那次提炼见 matching.ts）
+    const coverLetterFinal = await settleGreetingLength(draft.coverLetter, {
+      job,
+      profile,
+      resumeText,
+      model,
+      greetingInstruction: greetingInstructions || DEFAULT_ANALYZE_GREETING_INSTRUCTIONS,
+      route: external ? 'external' : undefined,
+      jobRef,
+      modeEpoch: epoch,
+    });
+    // 交付前最后一次比对代数（求职信重写是最后一段可长等待的生成，F53）
+    assertEpoch();
 
     return {
       ...draft,
@@ -983,15 +1044,10 @@ ${untrustedJobSection(JSON.stringify(jobView))}
       rewrites: allRewrites,
       qualifierLoss,
       review: reviewMeta,
-      coverLetter: await settleGreetingLength(draft.coverLetter, {
-        job,
-        profile,
-        resumeText,
-        model,
-        greetingInstruction: greetingInstructions || DEFAULT_ANALYZE_GREETING_INSTRUCTIONS,
-      }),
+      coverLetter: coverLetterFinal,
       match: buildMatch(),
       method: 'ai',
+      source: external ? 'external' : 'key',
       // AI 首次返回的 JSON 不完整、已由二次补齐修复时，提示（内容仍来自 AI，非降级）
       // M-20：unmatched（无原文支撑、挂不上 source 的条目）并入了交付结果，必须给出人工核对提示，
       // 否则「编造 bullet」会静默混进定制稿。
@@ -1002,11 +1058,20 @@ ${untrustedJobSection(JSON.stringify(jobView))}
           : undefined),
     };
   } catch (error: any) {
+    // 模式切换作废：原样抛出，不转本地结果（「本地内容」会让使用者以为定制已完成，A7）。
+    // 判据用「入口 epoch 已失效」而非单一错误码：作废可能以 AI_AGENT_CANCELLED（在途任务被
+    // invalidateAgentAnswers 取消）到达，错误码与 AI_CANCELLED_BY_MODE_SWITCH 不同（code review #2）。
+    if (agentModeEpoch() !== epoch) {
+      throw new AIError('AI_CANCELLED_BY_MODE_SWITCH', 'AI 来源模式已切换，本次生成作废。');
+    }
+    if (error instanceof AIError && error.code === 'AI_CANCELLED_BY_MODE_SWITCH') throw error;
     const kind = aiFailureKind(error);
     const reason =
-      kind === 'config-missing' || kind === 'service-error'
-        ? `AI 请求${kind === 'config-missing' ? '未配置' : '异常'}，已回退本地规则（${error?.message || '未知原因'}）。`
-        : `AI 返回内容解析异常，已回退本地规则（${error?.message || '未知原因'}）。`;
+      external
+        ? `外部 Agent 不可用，已回退本地规则（${error?.message || '未知原因'}）。`
+        : kind === 'config-missing' || kind === 'service-error'
+          ? `AI 请求${kind === 'config-missing' ? '未配置' : '异常'}，已回退本地规则（${error?.message || '未知原因'}）。`
+          : `AI 返回内容解析异常，已回退本地规则（${error?.message || '未知原因'}）。`;
     return localFallback(reason);
   }
 }

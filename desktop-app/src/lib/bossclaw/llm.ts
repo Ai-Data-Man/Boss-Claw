@@ -4,7 +4,7 @@
 import type { AppConfig } from './types';
 import { electronApi } from '@/lib/electronApi';
 import { useRuntimeLogsStore } from '@/store/useRuntimeLogsStore';
-import { AgentAnswerError, requestAgentAnswer, AGENT_ANSWER_MIN_WAIT_MS } from './agentAnswer';
+import { AgentAnswerError, requestAgentAnswer, AGENT_ANSWER_MIN_WAIT_MS, AGENT_ANSWER_MAX_WAIT_MS, agentModeEpoch, type AgentAnswerJobRef } from './agentAnswer';
 import { resolveThinkingProfile, isThinkingActive } from './thinkingCapability';
 import { getCachedCapability } from './capabilitiesStore'; // 已探测的网关能力（上下文/思考等级/模态）
 import { adaptPayloadToError, modelParamKey, resolveModelParamPlan, type OutputTokenField } from './modelParams';
@@ -247,6 +247,23 @@ export interface CallOptions {
   jsonMode?: boolean;
   /** 用途标签（如「职业画像」「打招呼语」），用于日志/展示 */
   purpose?: string;
+  /** 外部接管路由标记：带它时即使有 Key 也转代答队列（等待上限放宽到 240 秒） */
+  route?: 'external';
+  /** 岗位/会话引用：随代答任务下发，外部 Agent 据此深读上下文（aiRoute/jobRefOfJob） */
+  jobRef?: AgentAnswerJobRef;
+  /** 入队时的模式代数：与当前代数不一致 → 以 AI_CANCELLED_BY_MODE_SWITCH 拒绝，不再派发任何请求 */
+  modeEpoch?: number;
+}
+
+/**
+ * 模式切换作废检查（F50）：options 带代数且与当前代数不一致时抛 AI_CANCELLED_BY_MODE_SWITCH。
+ * 该错误码必须原样穿出模型层的所有 catch（截断重试 / JSON 补齐）——它们在既有语义里会
+ * 「沿用首次内容」或返回 null，作废一旦被吞就等于没拦。
+ */
+function assertModeEpoch(options: CallOptions): void {
+  if (options.modeEpoch != null && options.modeEpoch !== agentModeEpoch()) {
+    throw new AIError('AI_CANCELLED_BY_MODE_SWITCH', 'AI 来源模式已切换，本次生成已作废。', { staleEpoch: options.modeEpoch, currentEpoch: agentModeEpoch() });
+  }
 }
 
 // ===== JSON 输出（对齐 DeepSeek JSON Output 官方文档）=====
@@ -389,7 +406,7 @@ async function repairJsonViaModel(
   originalPayload: any,
   apiKey: string,
   timeoutMs: number,
-  opts: { maxTokens?: number; systemPrompt?: string } = {}
+  opts: { maxTokens?: number; systemPrompt?: string; modeEpoch?: number } = {}
 ): Promise<any | null> {
   const content = String(brokenContent || '').trim();
   if (content.length < 12 || !/[[{]/.test(content)) return null; // 太短/不像 JSON，不值得二次调用
@@ -417,13 +434,20 @@ async function repairJsonViaModel(
   payload[tokenField] = Math.min(Math.max(600, requested), MODEL_MAX_OUTPUT_TOKENS);
   delete payload.thinking; // 修复不需要思考模式
   try {
+    // 模式切换作废（F50）：二次补齐同样是一次真实网络请求，发送之前比对
+    if (opts.modeEpoch != null && opts.modeEpoch !== agentModeEpoch()) {
+      throw new AIError('AI_CANCELLED_BY_MODE_SWITCH', 'AI 来源模式已切换，本次生成已作废。');
+    }
     const r = await requestModel(url, payload, apiKey, timeoutMs);
     const body = await r.text();
     if (!r.ok) return null;
     const parsed = JSON.parse(body);
     const repaired = String(parsed?.choices?.[0]?.message?.content || '').trim();
     return repaired ? extractJson(repaired) : null;
-  } catch {
+  } catch (error) {
+    // 作废错误必须穿出（F50）：本 catch 的一贯语义是「补齐失败返回 null、由调用方降级」，
+    // 作废一旦被吞就会被降级成 AI_INVALID_JSON / AI_TRUNCATED，等于没拦
+    if (error instanceof AIError && error.code === 'AI_CANCELLED_BY_MODE_SWITCH') throw error;
     return null;
   }
 }
@@ -463,31 +487,38 @@ function modelNameHint(status: number, bodyText: string): string {
 export async function callModel(messages: ChatMessage[], config: AppConfig['model'], options: CallOptions = {}): Promise<any> {
   const jsonMode = options.jsonMode ?? true;
   const baseMaxTokens = effectiveMaxTokens(options.maxTokens, jsonMode);
+  // 模式切换作废：入口即拦（先于任何提炼纠偏与代答入队）
+  assertModeEpoch(options);
   // P1-11：apiKey 去空白——粘贴进设置时经常带首尾空格，「  sk-xxx  」会被当成有效 Key 发送
   // 并拿到含糊的鉴权报错；统一 trim 后再判定「未配置 → agent 代答」
   const apiKey = String(config?.apiKey || '').trim();
   // 官方要求②兜底：JSON 模式 prompt 必须含 json 字样，并统一注入 JSON 输出契约（幂等）。
   // 已合规时原样透传，不改动 messages（保住服务端 prompt cache 前缀）。
   const effectiveMessages = jsonMode ? ensureJsonPromptContract(messages) : messages;
-  // 未配置 API Key：优先交给外部 agent 代答（agent 在线时把任务挂进本地队列，等 agent 用自有模型回填，
-  // 结果形态与真实模型调用完全一致）；agent 不在线 / 超时未答 / 主动放弃 → 抛 AIError 由上层走本地规则兜底。
-  if (!apiKey) {
-    // 「AI 未用上」的行为事实：只在**首次**发生时记一条 WARN（本会话内去重），避免批量分析时刷屏。
-    // 归因说清楚是「未配置 API Key」，不是网络超时；引导去设置页配置，不暴露代答通道 / MCP 工具名。
-    if (!aiMissingKeyLogged) {
-      aiMissingKeyLogged = true;
-      useRuntimeLogsStore
-        .getState()
-        .addLog(
-          'warn',
-          '未配置大模型 API Key：AI 分析 / 生成（岗位评分、打招呼语、职业画像、定制简历）本次全部使用本地规则，日志里不会再重复提醒。可在「设置 → AI / LLM 配置」填写 API Key 后启用。'
-        );
+  // 未配置 API Key → 既有代答链；配置了 Key 但带 external 路由标记 → 外部接管（同样转代答队列）。
+  // 「未配置 Key」的告警只对真实缺 Key 的情形记账（external 路由有 Key，不是缺配置）。
+  if (!apiKey || options.route === 'external') {
+    if (!apiKey) {
+      // 「AI 未用上」的行为事实：只在**首次**发生时记一条 WARN（本会话内去重），避免批量分析时刷屏。
+      // 归因说清楚是「未配置 API Key」，不是网络超时；引导去设置页配置，不暴露代答通道 / MCP 工具名。
+      if (!aiMissingKeyLogged) {
+        aiMissingKeyLogged = true;
+        useRuntimeLogsStore
+          .getState()
+          .addLog(
+            'warn',
+            '未配置大模型 API Key：AI 分析 / 生成（岗位评分、打招呼语、职业画像、定制简历）本次全部使用本地规则，日志里不会再重复提醒。可在「设置 → AI / LLM 配置」填写 API Key 后启用。'
+          );
+      }
     }
     return await answerViaAgent(effectiveMessages, {
       jsonMode,
       purpose: options.purpose,
       maxTokens: baseMaxTokens,
       timeoutMs: Number(options.timeoutMs || 90000),
+      external: options.route === 'external',
+      jobRef: options.jobRef,
+      modeEpoch: options.modeEpoch,
     });
   }
   const url = `${String(config.baseUrl || 'https://api.deepseek.com').replace(/\/$/, '')}/chat/completions`;
@@ -528,6 +559,8 @@ export async function callModel(messages: ChatMessage[], config: AppConfig['mode
 
   /** 单次往返：发请求 → 4xx 参数/格式不兼容时按服务端提示改写请求体重发 → 取出 content / finish_reason。 */
   const requestOnce = async (over: { maxTokens?: number; nudge?: string } = {}) => {
+    // 模式切换作废（F50）：首次调用、截断与空内容的再索取都经本入口发出，重发前一律比对
+    assertModeEpoch(options);
     // 参数口径（输出长度字段名 / 能否发 temperature）每次重建：上一轮纠偏学到的结论要立刻生效。
     const plan = resolveModelParamPlan(config.provider, config.model, config.baseUrl);
     const tokenField: OutputTokenField = plan.tokenField;
@@ -569,6 +602,7 @@ export async function callModel(messages: ChatMessage[], config: AppConfig['mode
       }
       if (!next) break;
       payload = next; // 记下「真正成功的那份请求体」，供 JSON 补齐调用沿用同一参数口径
+      assertModeEpoch(options); // 模式切换作废（F50）：每一次 4xx 自适应重发之前比对
       response = await requestModel(url, next, apiKey, timeoutMs);
       bodyText = await response.text();
     }
@@ -622,6 +656,8 @@ export async function callModel(messages: ChatMessage[], config: AppConfig['mode
         payload = second.payload;
       }
     } catch (error) {
+      // 作废错误必须穿出（F50）：首次已有内容时下面会 break「沿用首次结果」，作废一旦被吞就等于没拦
+      if (error instanceof AIError && error.code === 'AI_CANCELLED_BY_MODE_SWITCH') throw error;
       // 重试本身失败：首次已有内容则沿用首次结果，否则抛出（保留 AI_EMPTY 语义供上层判断可重试性）
       if (content) break;
       if (error instanceof AIError && error.code !== 'AI_EMPTY') throw error;
@@ -666,6 +702,7 @@ export async function callModel(messages: ChatMessage[], config: AppConfig['mode
   if (parsed === undefined) {
     const viaModel = await repairJsonViaModel(url, content, payload, apiKey, timeoutMs, {
       maxTokens: truncatedFinal ? Math.min(baseMaxTokens * 2, MODEL_MAX_OUTPUT_TOKENS) : baseMaxTokens,
+      modeEpoch: options.modeEpoch,
       systemPrompt: effectiveMessages
         .filter((m) => m.role === 'system')
         .map((m) => m.content)
@@ -710,14 +747,17 @@ export async function callModel(messages: ChatMessage[], config: AppConfig['mode
  */
 async function answerViaAgent(
   messages: ChatMessage[],
-  ctx: { jsonMode: boolean; purpose?: string; maxTokens: number; timeoutMs: number }
+  ctx: { jsonMode: boolean; purpose?: string; maxTokens: number; timeoutMs: number; external?: boolean; jobRef?: AgentAnswerJobRef; modeEpoch?: number }
 ): Promise<any> {
   // P1-07：代答等待上限与「请求模型的网络超时」解耦——此前 analyzeJob 等未传 timeoutMs 的调用
   // 默认 90s 网络超时被 ×2 成 180s 白等（每岗位静默等 3 分钟才回落本地规则，批量分析累计可达数十分钟）；
   // 代答是「人在环外」的异步队列，取调用方超时与 60s 上限的较小者，超时即回落本地规则。
   // 注：agentAnswer.ts 内部仍有 30s~240s 的防御 clamp（AGENT_ANSWER_MIN/MAX_WAIT_MS），本值只是上层志愿的上限。
+  // 外部接管（2026-12）：外部 Agent 是「领任务→唤起→生成→回填」的异步链，等待直接取代码已有的
+  // 防御上限 240 秒（AGENT_ANSWER_MAX_WAIT_MS），不引入新数值、也不被调用方的网络超时压低
+  // （跟聊传 45s 只是 Key 路由的网络超时口径）；有 Key 也不直连。
   const AGENT_ANSWER_WAIT_MS = 60_000;
-  const waitMs = Math.min(Math.max(ctx.timeoutMs, AGENT_ANSWER_MIN_WAIT_MS), AGENT_ANSWER_WAIT_MS);
+  const waitMs = ctx.external ? AGENT_ANSWER_MAX_WAIT_MS : Math.min(Math.max(ctx.timeoutMs, AGENT_ANSWER_MIN_WAIT_MS), AGENT_ANSWER_WAIT_MS);
   const ask = async (attempt: number, nudge?: string): Promise<string> => {
     try {
       const text = await requestAgentAnswer({
@@ -727,6 +767,9 @@ async function answerViaAgent(
         maxTokens: ctx.maxTokens,
         timeoutMs: waitMs,
         attempt,
+        external: ctx.external,
+        jobRef: ctx.jobRef,
+        modeEpoch: ctx.modeEpoch,
       });
       return String(text ?? '').trim();
     } catch (error) {
@@ -746,6 +789,8 @@ async function answerViaAgent(
   } catch {
     /* 落到下方一次纠偏重试 */
   }
+  // 纠偏第二次索取之前再比对一次代数（F50）：切换后旧流程不再派生新任务
+  assertModeEpoch({ modeEpoch: ctx.modeEpoch });
   content = await ask(
     2,
     '（上一次回填的内容不是合法 json）请只输出完整、可解析的 json：必须以 { 开头、以 } 结尾，' +
@@ -1079,6 +1124,30 @@ function cloneCallResult<T>(value: T): T {
  * 任何输入（简历/画像/岗位/提示词/模型参数）变化都会产生新 key，保证命中结果与当前输入严格一致。
  * 仅缓存成功结果；AI 错误、测试连接不受缓存影响。
  */
+/**
+ * 缓存 key 的输入数组（导出的纯函数，供回归断言「路由不同 → key 不同」）。
+ * 已归一化派生值（temperature/maxTokens/jsonMode）由调用方传入，保证与真实请求同一口径。
+ */
+export function aiCacheKeyInput(
+  scope: AICacheScope,
+  config: AppConfig['model'],
+  options: Pick<CallOptions, 'route'>,
+  messages: ChatMessage[],
+  derived: { temperature: number; maxTokens: number; jsonMode: boolean }
+): unknown[] {
+  return [
+    scope,
+    config.provider,
+    config.model,
+    derived.temperature,
+    derived.maxTokens,
+    derived.jsonMode,
+    contextBudgetSignature(config),
+    options.route ?? null,
+    messages,
+  ];
+}
+
 export async function cachedCallModel(
   messages: ChatMessage[],
   config: AppConfig['model'],
@@ -1095,18 +1164,9 @@ export async function cachedCallModel(
   // 上下文预算口径（窗口大小 + 用量档位）必须进 key：短文本（如几百字的简历片段）在任何档位下
   // 都不会被裁到，messages 完全一致；若不带档位，用户从「40%」切到「全满」后会命中旧档位的缓存，
   // 看起来像开关没生效（详见 contextBudget.ts::contextBudgetSignature）。
-  const key = hashText(
-    JSON.stringify([
-      scope,
-      config.provider,
-      config.model,
-      temperature,
-      maxTokens,
-      jsonMode,
-      contextBudgetSignature(config),
-      messages,
-    ])
-  );
+  // 路由身份也进 key（2026-12，外部接管）：同一输入在 key / external 两种来源下不互串结果——
+  // 被取消的外部任务不会写缓存，但 Key 模式的成功结果只对 api 模式的相同请求可见。
+  const key = hashText(JSON.stringify(aiCacheKeyInput(scope, config, options, messages, { temperature, maxTokens, jsonMode })));
 
   const now = Date.now();
   // P1-01：进程内一级缓存——首次调用才 parse 一次 localStorage，之后全部内存查表
@@ -1125,7 +1185,12 @@ export async function cachedCallModel(
   }
   if (map[key]) delete map[key]; // 已过期：清理
 
-  const inFlight = aiCacheInFlight.get(key);
+  // 在途去重配对键（2026-12，外部接管）：缓存键 + 模式代数。缓存条目本身不比对代数（键含路由，
+  // 条目只对同源请求可见，被取消的外部任务不会写缓存）；但在飞的 Promise 必须按代数配对——
+  // 切换回同一模式后，新代数的同键请求若挂到已被取消的旧请求上，会收到旧请求的作废错误。
+  // 取、存、失败删除、finally 身份比较与删除**四处**全部使用该键；持久缓存键仍为 key。
+  const inFlightKey = `${key}:${options.modeEpoch ?? ''}`;
+  const inFlight = aiCacheInFlight.get(inFlightKey);
   // 并发等待同一在飞请求时同样返回克隆：否则多个调用方共用同一个对象、互相改写（审查 #2）
   if (inFlight) return inFlight.then((v) => cloneCallResult(v));
 
@@ -1155,14 +1220,14 @@ export async function cachedCallModel(
   // P1-02：失败立即让位重试——并发窗口内不共享瞬时失败（网络抖动不扩散成整批降级）；
   // finally 里的身份校验（=== guarded）防止任务完成后新写同 key 时误删新条目。
   const guarded = task.catch((e) => {
-    aiCacheInFlight.delete(key);
+    aiCacheInFlight.delete(inFlightKey);
     throw e;
   });
-  aiCacheInFlight.set(key, guarded);
+  aiCacheInFlight.set(inFlightKey, guarded);
   try {
     // 审查 #2：调用方拿到的永远是副本，缓存条目/生产者对象都不可被外部改写
     return cloneCallResult(await guarded);
   } finally {
-    if (aiCacheInFlight.get(key) === guarded) aiCacheInFlight.delete(key);
+    if (aiCacheInFlight.get(inFlightKey) === guarded) aiCacheInFlight.delete(inFlightKey);
   }
 }

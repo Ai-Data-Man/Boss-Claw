@@ -217,7 +217,9 @@ export const TailorResultView: React.FC<TailorResultViewProps> = ({
             <Space size={8}>
               <RobotOutlined style={{ color: 'var(--brand)' }} />
               <span className="tailor-header-title">定制结果</span>
-              {tailor.method === 'ai' ? <Tag color="green">AI 生成</Tag> : <Tag>本地规则兜底</Tag>}
+              {tailor.method === 'ai'
+                ? tailor.source === 'external' ? <Tag color="blue">外部 Agent 生成</Tag> : <Tag color="green">AI 生成</Tag>
+                : <Tag>本地规则兜底</Tag>}
             </Space>
           </div>
         }

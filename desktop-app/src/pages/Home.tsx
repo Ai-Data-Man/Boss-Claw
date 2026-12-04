@@ -434,8 +434,8 @@ export default function Home() {
         />
       </div>
 
-      {/* 任务控制中心 */}
-      <div className="soft-block ctrl-panel" style={{ marginBottom: 20 }}>
+      {/* 任务控制中心（含开始投递/批量确认等授权控件：加受保护标记，agent 通用点击不得触发，I11） */}
+      <div className="soft-block ctrl-panel" style={{ marginBottom: 20 }} data-agent-protected>
         <div className="ctrl-panel__head">
           <div className="ctrl-panel__title">
             <ThunderboltOutlined style={{ color: 'var(--brand)' }} /> 任务控制中心
