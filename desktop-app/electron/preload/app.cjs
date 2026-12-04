@@ -13,6 +13,9 @@ const ALLOWED_IPC_CHANNELS = new Set([
   'jc:app-info', 'jc:autostart-get', 'jc:autostart-set',
   'jc:backup-delete', 'jc:backup-dir-get', 'jc:backup-dir-pick', 'jc:backup-dir-set', 'jc:backup-read', 'jc:backup-write',
   'jc:boss-login', 'jc:boss-logout', 'jc:bridge-control', 'jc:bridge-token',
+  'jc:control-bridge-status',
+  'jc:conversation-append', 'jc:conversation-clear', 'jc:conversation-export',
+  'jc:conversation-import', 'jc:conversation-list', 'jc:conversation-read',
   'jc:camoufox-call', 'jc:camoufox-restart', 'jc:camoufox-status', 'jc:camoufox-stop', 'jc:clipboard-write',
   'jc:cloak-binary', 'jc:cloak-event', 'jc:cloak-health', 'jc:cloak-page-back', 'jc:cloak-page-close',
   'jc:cloak-page-forward', 'jc:cloak-page-input', 'jc:cloak-page-list', 'jc:cloak-page-navigate',
@@ -124,6 +127,17 @@ const api = {
 
   // 本地桥（OpenClaw）访问令牌：随机生成、存于 ~/.bossclaw/bridge-token（C-2，不再随 bundle 分发）
   bridgeToken: () => ipcRenderer.invoke('jc:bridge-token'),
+
+  // 控制桥状态（只读，不含令牌）：OpenClaw 页接管卡片每 5 秒刷新用
+  controlBridgeStatus: () => ipcRenderer.invoke('jc:control-bridge-status'),
+
+  // 跟聊会话记录（外部 Agent 接管，2026-12）：渲染层经 conversationRepo.ts 封装调用
+  conversationAppend: (input) => ipcRenderer.invoke('jc:conversation-append', input),
+  conversationList: (opts) => ipcRenderer.invoke('jc:conversation-list', opts),
+  conversationRead: (opts) => ipcRenderer.invoke('jc:conversation-read', opts),
+  conversationExport: () => ipcRenderer.invoke('jc:conversation-export'),
+  conversationImport: (text) => ipcRenderer.invoke('jc:conversation-import', text),
+  conversationClear: () => ipcRenderer.invoke('jc:conversation-clear'),
 
   // 内置浏览器 webview 预加载脚本绝对路径（由 BrowserView 组件读取后设置到 <webview>）
   // 注意：webview 标签的 preload 属性协议必须是 file:（Electron 文档硬性要求，反斜杠绝对路径会被拒绝加载）

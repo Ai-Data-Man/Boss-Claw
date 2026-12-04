@@ -130,6 +130,9 @@ export interface CamoufoxChatResult {
   hrLastMessage?: string;
   /** 双方最近的消息（按时序，早→晚）：mode='check'/'auto' 命中跟聊时回传，供多轮 AI 回复 */
   hrHistory?: ChatHistoryEntry[];
+  /** 核验到的会话身份（boss 700/701 回传，F59）：会话记录键以此构造，缺失时本轮不入账 */
+  conversationName?: string;
+  conversationCompany?: string;
   /** 本次为「只读巡检」（mode='check'）：仅读取会话，未发送任何消息 */
   checked?: boolean;
   error?: string;

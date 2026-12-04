@@ -112,14 +112,54 @@ export function queryInteractive(
 }
 
 /**
- * H-2：应用自身作用域下的「高危控件」黑名单。
+ * H-2：应用自身作用域下的「高危控件」拦截。
  * agent 经 uiClick / uiType / uiSubmit（scope='app'）可合成点击应用界面控件，
  * `uiClick(label='一键投递'/'开始批量沟通')` 会绕过动作白名单与 executionMode 护栏触发真实批量投递。
- * 这里对目标控件的可见文本 / aria-label / placeholder 做语义拦截：命中即拒绝。
+ * 判定两层（I11）：① 显式受保护标记 `data-agent-protected`（发送/授权/模型管理控件所在的卡片、行或
+ * 包裹元素加标记——无文字的开关、按钮内的图标子节点都盖得住，F44）；② 语义词表，按
+ * 「动作所属控件 + 被点中元素」两层文本判定（F38：被点中的常是图标/文字节点，只查被点元素会漏拦）。
  * （只作用于 agent 控制链；用户在本机界面上手动点击不受影响。）
  */
 export const DANGEROUS_APP_CONTROL_RE =
   /投递|发送|打招呼|招呼语|沟通|批量|一键|全部|确认|清空|删除|移除|忽略|停止|开始|启动|恢复|重置|退出登录|登录|扫码/;
+
+/** 「动作所属控件」的交互祖先选择器（与 webview 侧 uvOwner 同一口径） */
+const INTERACTIVE_OWNER_SELECTOR = [
+  'button',
+  'input',
+  'textarea',
+  'select',
+  'a[href]',
+  '[role="button"]',
+  '[role="checkbox"]',
+  '[role="radio"]',
+  '[role="switch"]',
+  '[role="tab"]',
+  '[role="menuitem"]',
+  'label',
+].join(',');
+
+/**
+ * 动作所属控件：取被点中元素最近的交互祖先，没有则取自身。
+ * queryInteractive 返回的常是按钮内部的图标或文字节点，clickElement 对它 el.click()、
+ * 事件冒泡到按钮即触发；判定必须归到按钮本体上做。
+ */
+export function ownerControl(el: HTMLElement): HTMLElement {
+  try {
+    return (el.closest(INTERACTIVE_OWNER_SELECTOR) as HTMLElement | null) || el;
+  } catch {
+    return el;
+  }
+}
+
+/** 受保护标记：被点中元素或其祖先带 `data-agent-protected` 即视为受保护控件。 */
+export function hasProtectedAncestor(el: HTMLElement): boolean {
+  try {
+    return Boolean(el.closest('[data-agent-protected]'));
+  } catch {
+    return false;
+  }
+}
 
 /** 目标控件的可读文本（可见文本 + aria-label + placeholder） */
 export function describeControlText(el: HTMLElement): string {
@@ -127,9 +167,15 @@ export function describeControlText(el: HTMLElement): string {
   return `${textOf(el)} ${el.getAttribute('aria-label') || ''} ${(el as HTMLInputElement).placeholder || ''}`.trim();
 }
 
-/** 该控件是否属应用界面高危操作（agent 不得触发） */
+/** 该控件是否属应用界面高危操作（agent 不得触发）：标记优先，其次两层文本词表。 */
 export function isDangerousAppControl(el: HTMLElement): boolean {
-  return DANGEROUS_APP_CONTROL_RE.test(describeControlText(el));
+  if (!el) return false;
+  if (hasProtectedAncestor(el)) return true;
+  const owner = ownerControl(el);
+  return (
+    DANGEROUS_APP_CONTROL_RE.test(describeControlText(owner)) ||
+    DANGEROUS_APP_CONTROL_RE.test(describeControlText(el))
+  );
 }
 
 /** 采集可见交互元素快照，供 agent 「看见」界面可操作点 */export function snapshotInteractive(

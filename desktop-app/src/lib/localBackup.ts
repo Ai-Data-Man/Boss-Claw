@@ -24,7 +24,7 @@ import {
   onPersistFailure,
 } from './persistSafe';
 import { BACKUP_KEYS, mergeLegacyResumeIntoQueueText, stripResumeFromLegacyDataText } from './storage'; // P2-03：备份键清单收敛到 storage.ts 登记表
-import { isQueueFileMode } from './bossclaw/queueMode';
+import { CONVERSATION_STORE_KEY, clearConversationStore, getConversationSnapshotText, importConversationData } from './bossclaw/conversationRepo';import { isQueueFileMode } from './bossclaw/queueMode';
 import {
   QUEUE_STORE_KEY,
   clearQueueStore,
@@ -60,10 +60,13 @@ export async function getBackupDir(): Promise<string> {
   }
 }
 
-/** 收集各 persist 键的值，组装备份包（队列在文件模式下取 store 内存快照，见 issue #10） */
+/** 收集各 persist 键的值，组装备份包（队列在文件模式下取 store 内存快照，见 issue #10）。
+ *  会话记录（CONVERSATION_STORE_KEY）是异步 IPC 快照，本同步函数跳过——由 doWriteLocalBackup
+ *  在收集前后按「先采样、再取快照」的顺序补进 bundle.keys（见下方调用点）。 */
 export function gatherBundle(): BackupBundle {
   const keys: Record<string, string | null> = {};
   for (const k of BACKUP_KEYS) {
+    if (k === CONVERSATION_STORE_KEY) continue; // 异步快照由调用方补
     if (k === QUEUE_STORE_KEY && isQueueFileMode()) {
       // 队列已迁至 <userData>/queue/：备份包内仍保留同一 key（格式不变，旧版本也能读），
       // 值取自 store 内存，保证「备份时刻」的队列与用户眼前一致。
@@ -137,11 +140,32 @@ async function doWriteLocalBackup(force = false): Promise<{ wrote: boolean; erro
       }
     }
     skipChecks = 0;
+    // 会话键的写代数必须**先于**异步快照采样（code review #8）：快照是 await，期间的新写入
+    // 会更新 epoch——若在快照之后才采样，基线锚到新 epoch 而快照里是旧内容，快路径会把
+    // 快照期间的新写误标为已备份。其余键照旧在 gatherBundle 时刻采样（无 await，无此问题）。
+    const conversationEpoch = persistDirtyEpoch(CONVERSATION_STORE_KEY);
+    // 会话记录（异步快照）：先取快照（内部先排空渲染层写链与主进程写链）——
+    // 取快照失败、或快照里有损坏文件被跳过时，本轮不写备份并返回错误（不覆盖上一份完整备份）；
+    // 备份写盘是整文件替换、没有部分成功的中间态，缺会话的包会把上一份含会话的备份顶掉。
+    let conversationSnapshot: { text: string; skipped: number } | null = null;
+    let conversationError: string | null = null;
+    try {
+      conversationSnapshot = await getConversationSnapshotText();
+      if (conversationSnapshot.skipped > 0) {
+        conversationError = `会话快照有 ${conversationSnapshot.skipped} 个损坏文件被跳过`;
+        conversationSnapshot = null;
+      }
+    } catch (e) {
+      conversationError = String((e as Error)?.message || e);
+    }
+    if (conversationError) return { wrote: false, error: `本轮未写备份：${conversationError}` };
     // P2-07：采集 bundle 的**同一时刻**快照各 key 写代数——基线必须锚定「采集时」而非「写盘后」。
     // 旧实现：写盘返回后才读 epoch，而写盘期间（T2→T4）可能已有新变更，导致该变更被误标为
     // 「已备份」（实际落盘的是旧值 V），下一轮快路径判定 clean 跳过 → 漏备份最多 4 个心跳周期。
-    const epochSnapshot = new Map(epochKeys().map((k) => [k, persistDirtyEpoch(k)]));
+    // 会话键用快照前的 conversationEpoch（见上）。
+    const epochSnapshot = new Map(epochKeys().map((k) => [k, k === CONVERSATION_STORE_KEY ? conversationEpoch : persistDirtyEpoch(k)]));
     const bundle = gatherBundle();
+    if (conversationSnapshot) bundle.keys[CONVERSATION_STORE_KEY] = conversationSnapshot.text;
     // 脏检查以 keys 内容为准（updatedAt 每次变化，不能纳入比对，否则会每分钟重写文件）
     const keysJson = JSON.stringify(bundle.keys);
     if (!force && lastBackupJson && keysJson === lastBackupJson) {
@@ -190,6 +214,19 @@ export async function restoreFromLocalBackup(): Promise<{ restored: boolean; err
     for (const [k, v] of Object.entries(r.bundle.keys)) {
       try {
         if (!allowed.has(k)) continue;
+        if (k === CONVERSATION_STORE_KEY) {
+          // 会话记录回签：null 视为清空；字符串走文件仓储整体替换
+          if (v == null) {
+            await clearConversationStore();
+          } else if (typeof v === 'string' && v.trim()) {
+            const w = await importConversationData(v);
+            if (!w.ok) throw new Error(w.error || '会话写入失败');
+          } else {
+            continue;
+          }
+          restoredCount += 1;
+          continue;
+        }
         if (k === QUEUE_STORE_KEY && !isQueueFileMode()) {
           // 回滚模式：队列要并回 bossclaw-data，不能孤立写入无人读取的键
           legacyQueueText = typeof v === 'string' ? v : null;

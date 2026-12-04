@@ -80,6 +80,9 @@ const RENDERER_ACTIONS = [
   'tasksGenerate',
   // F. 数据统计导出（只读：回传汇总 / 明细 / 报表文本，不落盘、不弹对话框）
   'statsExport',
+  // F2. 跟聊会话记录（只读，外部 Agent 接管）：列表元数据 + 按键分页读双方消息与事件
+  'conversationList',
+  'conversationRead',
   // G. agent 代答（应用未配置 API Key 时由外部 agent 接管 AI 生成）——
   //    常规用法请走专用工具 bossclaw_agent_tasks / bossclaw_agent_submit / bossclaw_agent_cancel；
   //    这里保留动作名是为了让「渲染层白名单唯一权威」与 MCP 侧清单保持一一对应（可被 app_action 直接调用）。
@@ -208,6 +211,8 @@ export const controlTools = [
       'greetingsAppend{items}｜directionPlanRebuild{ }｜directionItem{id,patch{enabled?,priority?}}｜tasksGenerate{ }（按方向重建任务卡片，不投递；**保留 cr_ 采集任务**，与首页「新建任务」同口径）\n' +
       '  - 数据统计导出（**只读**，与统计页同源口径）：statsExport{range?:"7d"|"30d"|"all", kind?:"summary"|"detail"|"report"}\n' +
       '    （返回 filename 与 content 文本，不落盘、不弹保存对话框 —— 落盘必须由人工在应用内完成；detail 已剔除会话 token 与招呼语正文）\n' +
+      '  - 跟聊会话记录（**只读**，外部 Agent 接管）：conversationList{limit?,offset?}（列表元数据：键/公司/岗位/消息数，不含正文）｜' +
+      'conversationRead{key,cursor?,limit?}（按键 + 游标分页读双方消息与事件；消息带来源 source：key/external/local/manual/unknown/hr）\n' +
       '主进程动作：focusWindow / minimize / maximize / windowState / reloadRenderer / openDevTools / screenshot: {}',
     annotations: WRITE_LOCAL,
     inputSchema: obj(

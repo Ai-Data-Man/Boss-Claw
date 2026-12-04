@@ -16,6 +16,7 @@ import { ThemeProvider } from './context/ThemeContext';
 // 渲染层控制运行时：为「本地控制桥」(BOSSCLAW_CONTROL=1) 提供状态快照与白名单动作。
 // 未开启控制桥时它只是挂一个 window.__bossclawControl，不产生任何副作用。
 import { installControlRuntime } from './lib/controlRuntime';
+import { installAiModeGuard } from './lib/bossclaw/aiRoute';
 // issue #13：antd Select 弹层偶发停在未对齐的默认位置（-1000vw/-1000vh），全局兜底补对齐
 import { installAntdPopupAlignGuard } from './lib/antdPopupAlignGuard';
 
@@ -44,6 +45,9 @@ function installGlobalErrorCatch(): void {
 }
 installGlobalErrorCatch();
 installControlRuntime();
+// AI 来源模式守卫（外部 Agent 接管）：jobAiMode 变化 → 作废在途的求职代答任务（7.1.2；
+// 作废只针对带代数的任务，无 Key 的模拟面试等既有代答不受影响）
+installAiModeGuard();
 installAntdPopupAlignGuard();
 
 const root = document.getElementById('root')!;

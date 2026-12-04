@@ -23,6 +23,7 @@ import { cachedCallModel, AIError, aiFailureKind, isRetryableAiOutputError } fro
 import { skillInstructionsFor } from './skills';
 import { resolveContextBudget } from './contextBudget';
 import { prepareContextText } from './oversizedContext';
+import { currentAiRoute } from './aiRoute';
 
 function explainProfileFallbackReason(reason = '', kind = ''): string {
   const message = String(reason || '').trim();
@@ -372,6 +373,11 @@ export async function buildProfile(resumeText: string, model: AppConfig['model']
   const text = cleanResumeText(resumeText);
   const fallback = buildLocalProfile(text);
   const anchor = profileToAnchor(fallback);
+  // 外部接管且无 Key（路由为 local；model 为本次实际使用的模型，F58）：直接本地画像，
+  // 不入代答队列（接管不移交画像这类高频判断，R20）。有 Key 时照走 Key。
+  if (currentAiRoute('profile', model) === 'local') {
+    return buildLocalProfile(text, '接管模式下未配置 API Key：职业画像由本地规则生成。', 'config-missing');
+  }
   let firstError: Error | null = null;
   try {
     // 缓存：key 含简历全文（含上下文预算口径）与锚点，简历未改动时重复生成画像直接命中，避免重复计费。

@@ -22,7 +22,15 @@ import { sharedPacer, markDelivered, resetDeliveredSinceRest } from '@/lib/bossc
 import { batchRestDelayMs } from '@/lib/bossclaw/activityWindow';
 import { cleanTitle } from '@/lib/bossclaw/jobDisplay';
 import { getErrorMessage } from '@/lib/bossclaw/helpers';
-import { generateReply } from '@/lib/bossclaw/greetings';
+import { generateReply, buildReplyJobContext, resolveReplyAction } from '@/lib/bossclaw/greetings';
+import { agentModeEpoch, jobRefOfJob } from '@/lib/bossclaw/agentAnswer';
+import { notifyAgentUnavailable } from '@/lib/notify';
+import {
+  recordConversationHistory,
+  recordConversationEvent,
+  conversationRefOf,
+  type ConversationRef,
+} from '@/lib/bossclaw/conversationRepo';
 import { rerankPending } from '@/lib/bossclaw/priority';
 import { platformEnabled, platformLabel, platformPriority, platformSupports } from '@/lib/bossclaw/platforms';
 import { claimDelivery, isDeliveryClaimed, releaseDelivery } from '@/lib/bossclaw/deliveryLock';
@@ -30,7 +38,7 @@ import { hrReplyConvKey, notifyHrReply } from '@/lib/notify';
 import { nextStageOnInterview } from '@/lib/bossclaw/progressStage';
 import type { PendingItem, ImageResume, JobPlatform, ProgressStage } from '@/lib/bossclaw/types';
 
-type ChatJobOutcome = 'success' | 'failed' | 'stop' | 'continue';
+type ChatJobOutcome = 'success' | 'failed' | 'stop' | 'continue' | 'retry';
 
 /**
  * 自动推进求职进展（P1-6）：只写 progressStage / progressUpdatedAt，绝不动 status。
@@ -58,6 +66,19 @@ function extractJobId(job: PendingItem['job']): string {
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
+// ===== 外部 Agent 接管：批量路径的延迟重试（F42）=====
+/** 外部不可用/模式切换作废后，同一岗位重新进入候选的延迟（毫秒）。 */
+export const REPLY_RETRY_DELAY_MS = 10 * 60 * 1000;
+/**
+ * chatJob 结果落账（纯函数，供回归断言）：`retry` → 移出已处理集合并写入延迟重试时刻；
+ * 其余结果（continue/success/failed/stop）不动。调用方在 chatJob 返回后执行。
+ */
+export function applyChatOutcome(run: EngineRun, itemId: string, outcome: ChatJobOutcome, now = Date.now()): void {
+  if (outcome !== 'retry') return;
+  run.processedIds.delete(itemId);
+  run.retryAfter.set(itemId, now + REPLY_RETRY_DELAY_MS);
+}
+
 /** 后台自动沟通负责的岗位状态（与工作台「一键投递」分工，避免争抢）：
  *  - approved（已批准待投递）：本后台负责发打招呼语；
  *  - opened（工作台「点击立即沟通」仅打开聊天窗、未发打招呼语）：本后台完成打招呼语的发送；
@@ -77,6 +98,8 @@ interface EngineRun {
   token: number;             // 本 run 的唯一标识（nextRunToken 单调递增生成）
   processedIds: Set<string>; // 本次运行已处理/已取走的岗位 id
   cancelRequested: boolean;  // stop() 置位的发送取消信号：chatJob 在真正网络发送前检查，已置位则不发送、不计成功
+  /** 外部不可用/模式切换作废的延迟重试表（岗位 id → 最早重试时刻，毫秒；仅内存态，运行结束即弃） */
+  retryAfter: Map<string, number>;
 }
 let nextRunToken = 0;                    // 单调递增：每次 start()/chatOne() 取新 token
 let currentRun: EngineRun | null = null; // 单一真值：null = 空闲（替代原 busy 互斥量 + ownerRun 归属）
@@ -112,15 +135,29 @@ function looksEngineDown(r: CamoufoxChatResult): boolean {
 /**
  * 带引擎自愈的沟通调用：因引擎不可用失败 → 自动重启 Camoufox 引擎并重试当前岗位；
  * 连续 MAX_ENGINE_RESTART 次重启仍失败 → 返回 {dead:true}，由调用方自动停止自动沟通。
+ * guard（2026-12 外部接管）：第一次调用与每次重启重试之前都检查；为假（模式切换作废 / 用户停止 /
+ * 原运行已被新运行取代）时不再调用发送闭包——闭包捕获的是生成时的回复文本，等待数分钟后
+ * 旧回复不能再发出去（F41、F51）。
  */
 async function chatWithEngineRecovery(
   send: () => Promise<CamoufoxChatResult>,
   jobTitle: string,
-  platform = 'boss'
+  platform = 'boss',
+  guard?: () => boolean
 ): Promise<{ result: CamoufoxChatResult; dead: boolean }> {
+  const guardOk = () => (guard ? guard() : true);
+  const guardBlocked = (): { result: CamoufoxChatResult; dead: boolean } => ({
+    result: { ok: false, sent: false, error: '本轮回复未发送（模式已切换或已停止）', invalidated: true } as CamoufoxChatResult,
+    dead: false,
+  });
+  if (!guardOk()) return guardBlocked();
   let result = await send();
   if (!looksEngineDown(result)) return { result, dead: false };
   for (let i = 1; i <= MAX_ENGINE_RESTART; i += 1) {
+    // 自愈循环内每轮都先查守卫（code review #5）：重启始终不就绪时 ready 分支永不执行，
+    // 只在 ready 后检查会让旧运行继续重启引擎并最终以 dead:true 收口——停止/切换应直接
+    // 返回 invalidated（岗位保留或延迟重试），且旧运行的重启不得干扰停止后立即启动的新运行
+    if (!guardOk()) return guardBlocked();
     useRuntimeLogsStore.getState().addChatLog({
       level: 'warn',
       stage: 'system',
@@ -136,6 +173,8 @@ async function chatWithEngineRecovery(
       ready = false;
     }
     await sleep(ENGINE_RESTART_WAIT_MS);
+    // 等待（重启 + 冷却）之后重查：等待期间发生切换/停止同样不再重试发送
+    if (!guardOk()) return guardBlocked();
     if (ready) {
       useRuntimeLogsStore.getState().addChatLog({
         level: 'info',
@@ -156,7 +195,9 @@ type ChatOpts = NonNullable<Parameters<typeof camoufoxChat>[2]>;
 /**
  * 生成并发送一次「AI 跟聊」回复（首次投递命中 needsReply 与「AI 跟聊监听」共用）。
  * 对齐觅星小臣：带多轮聊天记录生成结构化决策；HR 明确拒绝即收口；无需回复时只记指纹不发送。
- * 返回：sent=已发送；rejected=HR 已拒绝（收口）；none=无需回复；stop=引擎不可用需停止监听。
+ * 返回：sent=已发送；rejected=HR 已拒绝（收口）；none=无需回复；stop=引擎不可用需停止监听；
+ * unavailable=外部 Agent 未完成有效生成（不发送、不写指纹）；invalidated=模式切换作废（延迟重试）；
+ * cancelled=用户停止（岗位保留、不计成功——沿用既有用户停止语义，F51；取名区别于表示引擎不可用的 'stop'）。
  */
 async function aiReplyAndSend(args: {
   item: PendingItem;
@@ -166,8 +207,12 @@ async function aiReplyAndSend(args: {
   hrMessage: string;
   hrHistory?: ChatHistoryEntry[];
   baseOpts: ChatOpts;
-}): Promise<{ outcome: 'sent' | 'rejected' | 'none' | 'stop'; result?: CamoufoxChatResult }> {
-  const { item, jobId, title, company, hrMessage, hrHistory, baseOpts } = args;
+  /** 调用方持有的运行对象（chatJob 传入）：生成之后、发送之前的取消/归属检查（F51） */
+  run: EngineRun;
+  /** 会话记录引用（由 chatJob 按沟通结果返回的核验身份构造，F59）：历史与事件的写入定位 */
+  conversationRef?: ConversationRef;
+}): Promise<{ outcome: 'sent' | 'rejected' | 'none' | 'stop' | 'unavailable' | 'invalidated' | 'cancelled'; result?: CamoufoxChatResult }> {
+  const { item, jobId, title, company, hrMessage, hrHistory, baseOpts, run } = args;
   const { updatePending } = useDataStore.getState();
   const { addChatLog, addLog } = useRuntimeLogsStore.getState();
   const platform = String(item.job?.platform || 'boss');
@@ -189,6 +234,19 @@ async function aiReplyAndSend(args: {
     errorDetail: hrMessage ? `HR 消息：${hrPreview}` : '',
   });
 
+  // 入口代数与生成前来源（外部 Agent 接管，7.1.8）：生成期间模式切换 → 作废；来源供会话事件使用
+  const epoch = agentModeEpoch();
+  // 会话事件（7.3.4）：全部结果点统一带生成前来源 reply.source 与本次尝试 id
+  const convRef = args.conversationRef;
+  const attemptId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  const recordEvent = (
+    type: 'invalidated' | 'unreplied' | 'hr_rejected' | 'no_reply' | 'replied' | 'send_failed',
+    source: 'key' | 'external' | 'local',
+    extra: { reason?: string; text?: string; confirm?: string } = {},
+  ) => {
+    if (!convRef) return;
+    recordConversationEvent(convRef, { type, source, hrText: hrMessage.slice(0, 200), attemptId, ...extra });
+  };
   const reply = await generateReply({
     hrMessage,
     chatHistory: hrHistory,
@@ -197,7 +255,52 @@ async function aiReplyAndSend(args: {
     profile: useDataStore.getState().profile,
     communicationInfo: useDataStore.getState().communicationInfo,
     model: useSettingsStore.getState().config.model,
+    // 岗位上下文与任务引用：外部 Agent 需要知道在跟谁聊什么岗位（F28、5.5）
+    jobContext: buildReplyJobContext(item, { company, jobTitle: item.job?.title || title }),
+    jobRef: {
+      ...jobRefOfJob(item.job),
+      conversation: item.job?.recruiterName || undefined,
+      pendingId: item.id,
+    },
   });
+  // 收敛分支：代数作废 / 不可用优先于拒绝与无需回复（7.1.5 resolveReplyAction）
+  const action = resolveReplyAction(reply, epoch, agentModeEpoch());
+  if (action === 'invalidated') {
+    addChatLog({
+      level: 'warn', stage: 'ai_reply', jobId, jobTitle: title, company,
+      msg: 'AI 来源模式已切换，本轮回复作废未发送（岗位将在约 10 分钟后重新尝试）',
+      errorDetail: hrPreview,
+    });
+    recordEvent('invalidated', reply.source || 'local', { reason: 'mode_switch' });
+    return { outcome: 'invalidated' };
+  }
+  if (action === 'unavailable') {
+    // 外部未完成有效生成：不发送、不写指纹、不改进展；通知 + 批量路径延迟重试（F42、R12）
+    addChatLog({
+      level: 'warn', stage: 'ai_reply', jobId, jobTitle: title, company,
+      msg: reply.warning || '外部 Agent 未完成生成，本轮未回复（下一轮自动重试）',
+      errorDetail: `原因：${reply.unavailableReason || '未知'}`,
+    });
+    notifyAgentUnavailable({
+      convKey: notifyBase.convKey,
+      conversation: notifyBase.conversation,
+      jobTitle: title,
+      hrName,
+      reason: reply.unavailableReason || 'invalid',
+    });
+    recordEvent('unreplied', reply.source || 'local', { reason: reply.unavailableReason });
+    return { outcome: 'unavailable' };
+  }
+  // 用户停止：生成等待可达数分钟（外部接管），生成之后、任何后续分支之前检查原运行（F51）
+  if (currentRun !== run || run.cancelRequested) {
+    addChatLog({
+      level: 'warn', stage: 'ai_reply', jobId, jobTitle: title, company,
+      msg: '⏹ 生成期间用户已停止，本轮回复未发送（岗位保留待下次恢复）',
+      errorDetail: hrPreview,
+    });
+    recordEvent('invalidated', reply.source || 'local', { reason: 'user_stop' });
+    return { outcome: 'cancelled' };
+  }
 
   // HR 明确拒绝：不再回复，收口该会话（记录指纹 + 拒绝时间，避免下一轮重复生成）
   if (reply.outcome === 'hr_rejected') {
@@ -211,6 +314,7 @@ async function aiReplyAndSend(args: {
       msg: 'AI 判断 HR 已明确拒绝，结束该会话（不再回复）', errorDetail: hrPreview,
     });
     addLog('warn', `HR 已拒绝，已结束跟聊：${title}`);
+    recordEvent('hr_rejected', reply.source || 'local');
     return { outcome: 'rejected' };
   }
   // 无需回复（系统提示 / 表情 / 无实质内容）：只记指纹，避免下一轮重复调用 AI
@@ -220,6 +324,7 @@ async function aiReplyAndSend(args: {
       level: 'info', stage: 'ai_reply', jobId, jobTitle: title, company,
       msg: 'AI 判断本条无需回复（系统提示或无实质内容）', errorDetail: hrPreview,
     });
+    recordEvent('no_reply', reply.source || 'local');
     return { outcome: 'none' };
   }
 
@@ -244,6 +349,8 @@ async function aiReplyAndSend(args: {
   }
 
   const canAttach = platformSupports(platform as JobPlatform, 'attach');
+  // 发送守卫（F41、F51）：第一次调用与每次引擎重启重试之前都检查「代数未变 + 原运行仍是当前运行
+  // 且未被停止」；生成要等数分钟（外部接管），这期间用户切换模式或点「停止」后旧回复不能再发
   const replySend = await chatWithEngineRecovery(
     () => camoufoxChat(jobId, reply.text, {
       ...baseOpts,
@@ -252,7 +359,8 @@ async function aiReplyAndSend(args: {
       // HR 索要简历 → 回复后附带在线简历（图片简历仍按用户设置）
       sendOnlineResume: canAttach && (Boolean(baseOpts.sendOnlineResume) || reply.sendResume),
     }),
-    title, platform
+    title, platform,
+    () => agentModeEpoch() === epoch && currentRun === run && !run.cancelRequested
   );
   if (replySend.dead) {
     addChatLog({
@@ -262,6 +370,19 @@ async function aiReplyAndSend(args: {
     });
     addLog('error', `发送 AI 回复时引擎多次重启失败，自动沟通已停止：${title}`);
     return { outcome: 'stop', result: replySend.result };
+  }
+  // 守卫拦截（引擎重启等待期间切换/停止）：区分模式切换与用户停止
+  if ((replySend.result as { invalidated?: boolean })?.invalidated) {
+    const modeSwitched = agentModeEpoch() !== epoch;
+    addChatLog({
+      level: 'warn', stage: 'ai_reply', jobId, jobTitle: title, company,
+      msg: modeSwitched
+        ? 'AI 来源模式已切换，本轮回复作废未发送（岗位将在约 10 分钟后重新尝试）'
+        : '⏹ 等待发送期间用户已停止，本轮回复未发送（岗位保留待下次恢复）',
+      errorDetail: String(replySend.result?.message || ''),
+    });
+    recordEvent('invalidated', reply.source || 'local', { reason: modeSwitched ? 'mode_switch' : 'user_stop' });
+    return { outcome: modeSwitched ? 'invalidated' : 'cancelled' };
   }
   // 审查 #1：只有**真正发送成功**才记录「已回复的 HR 消息指纹」。
   // 原实现不校验 result.ok/sent 就落指纹：发送失败时该条消息会被后续轮次判成「已回复」跳过，
@@ -273,9 +394,19 @@ async function aiReplyAndSend(args: {
       msg: `AI 回复发送未确认成功：${String(replySend.result?.message || replySend.result?.error || '未知原因')}`,
       errorDetail: '未记录「已回复」指纹，下一轮会重新尝试发送。',
     });
+    // 发送失败也入事件（数量绑定会把它排除出「成功回复」的候选，防误绑）
+    recordEvent('send_failed', reply.source || 'local', {
+      reason: String(replySend.result?.message || replySend.result?.error || 'unknown'),
+      text: reply.text,
+    });
     return { outcome: 'none', result: replySend.result };
   }
   updatePending(item.id, { hrRepliedFingerprint: hrMessage });
+  // 发送确认成功：replied 事件（来源=生成前来源；文本=回复正文；确认依据=发送通道）
+  recordEvent('replied', reply.source || 'local', {
+    text: reply.text,
+    confirm: `camoufox:${replySend.result?.sentVia || 'enter'}`,
+  });
   return { outcome: 'sent', result: replySend.result };
 }
 
@@ -290,6 +421,8 @@ async function chatJob(item: PendingItem, run: EngineRun): Promise<ChatJobOutcom
   const title = cleanTitle(item.job?.title);
   const company = item.job?.company || '';
   const greeting = String(item.deliveryGreeting || item.analysis?.greeting || '').trim();
+  // 本轮沟通的会话记录引用（拿到聊天记录后由核验身份构造，供 aiReplyAndSend 写事件）
+  let chatJobConversationRef: ConversationRef | null = null;
 
   if (!greeting) {
     updatePending(item.id, { status: 'failed', error: '招呼语为空，无法自动沟通，请补充后再试', retryable: true });
@@ -404,6 +537,44 @@ async function chatJob(item: PendingItem, run: EngineRun): Promise<ChatJobOutcom
       return 'stop';
     }
 
+    // ===== 会话记录写入点（外部 Agent 接管，7.3.4）：拿到聊天记录后立即入账 =====
+    // 位置在「已建立会话无需回复」与指纹两处早退之前——早退的会话同样入账（F52）。
+    // 会话键必须用沟通结果返回的核验身份（conversationName/conversationCompany，F59）：
+    // 岗位元数据里的 recruiterName 可能为空，且用它会与监听路径按真实会话名入账的记录分裂；
+    // 身份缺失时本轮不写（不得用公司级键把同公司不同 HR 的会话合并）。
+    // 目标冲突（上方 602 分支）时不记录：打开的可能不是该岗位的会话。
+    if (platform === 'boss' && Array.isArray(result.hrHistory)) {
+      const convName = String(result.conversationName || '').trim();
+      const convCompany = String(result.conversationCompany || company).trim();
+      // ref 同时供后续 aiReplyAndSend 写事件（统一由该身份定位会话文件）
+      const conversationRef = convName
+        ? conversationRefOf({
+            platform: 'boss',
+            conversation: convName,
+            company: convCompany,
+            jobTitle: title || undefined,
+            pendingId: item.id,
+            platformJobId: jobId || undefined,
+          })
+        : null;
+      if (conversationRef) {
+        recordConversationHistory(
+          conversationRef,
+          result.hrHistory.map((m: { fromHr?: boolean; text?: string; sys?: boolean }) => ({
+            from: m?.fromHr ? 'hr' : 'me',
+            text: String(m?.text || ''),
+            sys: Boolean(m?.sys),
+          })),
+        );
+        chatJobConversationRef = conversationRef;
+      } else {
+        addChatLog({
+          level: 'warn', stage: 'system', jobId, jobTitle: title, company,
+          msg: '本轮沟通未回传会话身份，会话记录未入账（不影响沟通流程）',
+        });
+      }
+    }
+
     // 已与 HR 建立会话且无需回复（code 701）→ 不重复发打招呼语，标记跳过并收口
     if (result.alreadyChatted || result.code === 701) {
       updatePending(item.id, { status: 'skipped', error: '已建立会话，跳过重复打招呼', retryable: false });
@@ -432,10 +603,21 @@ async function chatJob(item: PendingItem, run: EngineRun): Promise<ChatJobOutcom
         hrMessage,
         hrHistory: Array.isArray(result.hrHistory) ? result.hrHistory : undefined,
         baseOpts,
+        run,
+        conversationRef: chatJobConversationRef || undefined,
       });
       if (replyOut.outcome === 'stop') {
         updatePending(item.id, { status: 'failed', error: 'Camoufox 引擎多次重启失败，自动沟通已停止', retryable: true });
         return 'stop';
+      }
+      // 用户停止：整体停止本运行（:1054 的 stop 处理），但**不改岗位状态**——岗位保留、不计成功，
+      // 与上方首次沟通前的取消检查（:337-340）语义一致（F51）
+      if (replyOut.outcome === 'cancelled') {
+        return 'stop';
+      }
+      // 模式切换作废 / 外部不可用：延迟约 10 分钟重试（不写指纹、不改岗位状态，F42）
+      if (replyOut.outcome === 'invalidated' || replyOut.outcome === 'unavailable') {
+        return 'retry';
       }
       if (replyOut.outcome !== 'sent') return 'continue'; // 已拒绝 / 无需回复：不改岗位状态
       result = replyOut.result!;
@@ -578,18 +760,36 @@ function isWaitingConversation(c: ChatWatchConversation, apiHasFromInfo: boolean
   return Boolean(c.unread) || Boolean(String(c.preview || '').trim());
 }
 
-/** 把会话匹配到工作台已投递岗位（用于记录 replySentAt / 指纹）：仅按 HR 姓名或公司做保守精确匹配 */
-function matchPendingForConversation(conv: ChatWatchConversation, pending: PendingItem[]): PendingItem | null {
+/**
+ * 把会话匹配到工作台已投递岗位（用于记录 replySentAt / 指纹）。匹配分两步（F43）：
+ * ① 先排除身份冲突——会话公司已知时，岗位公司非空且与归一化后的会话公司互不包含的候选一律排除
+ *   （唯一同名但公司不符的岗位不算命中：错配不只是记错状态，还会让回复带上另一家公司的岗位内容）；
+ *   平台取 job.platform（缺省 boss），与监听平台不同者排除；
+ * ② 再在相容候选里取招聘者姓名与会话名相等者；没有时取公司相等或包含者。恰好一个才匹配，
+ *   零个或多个 → null（调用方按「未匹配」处理：不写指纹、不改进展）。
+ */
+export function matchPendingForConversation(conv: ChatWatchConversation, pending: PendingItem[], watchPlatform = 'boss'): PendingItem | null {
   const name = normConvText(conv.name);
   const company = normConvText(conv.company);
   if (!name && !company) return null;
+  const compat: PendingItem[] = [];
   for (const p of pending) {
     if (p.status !== 'sent') continue;
+    const platform = String(p.job?.platform || 'boss');
+    if (platform !== watchPlatform) continue; // 身份冲突：平台不同
     const recruiter = normConvText(p.job?.recruiterName);
     const pCompany = normConvText(p.job?.company);
-    if (name && recruiter && name === recruiter) return p;
-    if (company && pCompany && (company === pCompany || company.includes(pCompany) || pCompany.includes(company))) return p;
+    // 身份冲突：会话公司已知而岗位公司与之互不包含（沿用既有的包含口径，归一化后比较）
+    if (company && pCompany && company !== pCompany && !company.includes(pCompany) && !pCompany.includes(company)) continue;
+    if ((name && recruiter) || (company && pCompany)) compat.push(p);
   }
+  const nameHits = name ? compat.filter((p) => normConvText(p.job?.recruiterName) === name) : [];
+  if (nameHits.length === 1) return nameHits[0];
+  const companyHits = company ? compat.filter((p) => {
+    const pCompany = normConvText(p.job?.company);
+    return pCompany && (company === pCompany || company.includes(pCompany) || pCompany.includes(company));
+  }) : [];
+  if (nameHits.length === 0 && companyHits.length === 1) return companyHits[0];
   return null;
 }
 
@@ -676,15 +876,51 @@ async function watchCycle(run: WatchRun): Promise<void> {
         // 打开失败（会话已折叠/页面结构变化等）：不阻断整轮，下一轮再试
         continue;
       }
+      // 岗位匹配上移（7.1.8）：打开成功即匹配，后续判断（含 needsReply 分支）都能拿到岗位条目
+      const matched = matchPendingForConversation(conv, useDataStore.getState().pending);
+      // ===== 会话记录写入点（7.3.4）：打开会话读到记录后立即入账（键用扫描得到的真实会话身份）=====
+      const convRef = conversationRefOf({
+        platform: 'boss',
+        conversation: convName,
+        company: convCompany,
+        jobTitle: matched?.job?.title || open.jobName || undefined,
+        pendingId: matched?.id,
+        platformJobId: matched?.job?.jobId || undefined,
+      });
+      if (Array.isArray(open.history) && open.history.length) {
+        recordConversationHistory(
+          convRef,
+          open.history.map((m: { fromHr?: boolean; text?: string; sys?: boolean }) => ({
+            from: m?.fromHr ? 'hr' : 'me',
+            text: String(m?.text || ''),
+            sys: Boolean(m?.sys),
+          })),
+        );
+      }
+      // 会话事件（全部结果点统一带生成前来源与尝试 id，7.3.4）
+      const watchAttemptId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      const recordWatchEvent = (
+        type: 'invalidated' | 'unreplied' | 'hr_rejected' | 'no_reply' | 'replied' | 'send_failed',
+        extra: { reason?: string; text?: string; confirm?: string } = {},
+      ) => {
+        recordConversationEvent(convRef, {
+          type,
+          source: (reply?.source as 'key' | 'external' | 'local') || 'local',
+          hrText: fp.slice(0, 200),
+          attemptId: watchAttemptId,
+          ...extra,
+        });
+      };
       if (!open.needsReply || !open.hrLastMessage) continue;
 
       const fp = String(open.hrLastMessage);
-      const matched = matchPendingForConversation(conv, useDataStore.getState().pending);
       // 已收口 / 已回复过这条 HR 消息 → 跳过（防重复回复）
       if (matched?.hrRejectedAt) continue;
       if (watchHandled.get(convName) === fp) continue;
       if (matched?.hrRepliedFingerprint === fp) continue;
 
+      // 入口代数（外部 Agent 接管）：生成期间模式切换 → 作废
+      const epoch = agentModeEpoch();
       const reply = await generateReply({
         hrMessage: fp,
         chatHistory: Array.isArray(open.history) ? open.history : undefined,
@@ -693,7 +929,45 @@ async function watchCycle(run: WatchRun): Promise<void> {
         profile: useDataStore.getState().profile,
         communicationInfo: useDataStore.getState().communicationInfo,
         model: useSettingsStore.getState().config.model,
+        // 岗位上下文与任务引用（F28、5.5）：匹配到条目时带完整岗位信息
+        jobContext: buildReplyJobContext(matched, { company: convCompany, jobTitle: open.jobName || '' }),
+        jobRef: matched
+          ? { ...jobRefOfJob(matched.job), conversation: convName || undefined, pendingId: matched.id }
+          : { ...jobRefOfJob(null), conversation: convName || undefined, company: convCompany || undefined },
       });
+      // 收敛分支（resolveReplyAction）：作废/不可用优先；运行归属检查（旧监听 run 已被替换/停止）
+      if (currentWatch !== run || run.cancelRequested) {
+        addLog('info', `跟聊监听：生成期间监听已停止或已重启，「${convName}」的回复未发送`);
+        recordWatchEvent('invalidated', { reason: 'user_stop' });
+        continue;
+      }
+      const action = resolveReplyAction(reply, epoch, agentModeEpoch());
+      if (action === 'invalidated') {
+        addLog('info', `AI 来源模式已切换，「${convName}」本轮回复作废，下一轮自动重试`);
+        addChatLog({
+          level: 'warn', stage: 'ai_reply', jobTitle: matched?.job?.title || convName, company: convCompany,
+          msg: 'AI 来源模式已切换，本轮回复作废未发送（下一轮自动重试）',
+        });
+        recordWatchEvent('invalidated', { reason: 'mode_switch' });
+        continue;
+      }
+      if (action === 'unavailable') {
+        // 外部未完成有效生成：不发送、不写指纹；通知（按会话 30 分钟聚合）
+        addChatLog({
+          level: 'warn', stage: 'ai_reply', jobTitle: matched?.job?.title || convName, company: convCompany,
+          msg: reply.warning || '外部 Agent 未完成生成，本轮未回复（下一轮自动重试）',
+          errorDetail: `原因：${reply.unavailableReason || '未知'}`,
+        });
+        notifyAgentUnavailable({
+          convKey: hrReplyConvKey(convName, convCompany),
+          conversation: convName,
+          jobTitle: matched?.job?.title || open.jobName || '',
+          hrName: convName,
+          reason: reply.unavailableReason || 'invalid',
+        });
+        recordWatchEvent('unreplied', { reason: reply.unavailableReason });
+        continue;
+      }
 
       // 通知参数（P1-4）：会话名即 HR 名（工作台岗位按 recruiterName/company 归一匹配，点通知能高亮到同一张卡）
       const notifyBase = {
@@ -717,6 +991,7 @@ async function watchCycle(run: WatchRun): Promise<void> {
           msg: `AI 判断「${convName}」已明确拒绝，结束该会话（不再回复）`,
         });
         addLog('warn', `HR 已拒绝，已结束跟聊：${convName}`);
+        recordWatchEvent('hr_rejected');
         continue;
       }
       // 无需回复（系统提示 / 表情 / 无实质内容）：只记指纹，避免下一轮重复调用 AI
@@ -727,6 +1002,7 @@ async function watchCycle(run: WatchRun): Promise<void> {
           level: 'info', stage: 'ai_reply', jobTitle: matched?.job?.title || convName, company: convCompany,
           msg: `AI 判断「${convName}」本条无需回复（系统提示或无实质内容）`,
         });
+        recordWatchEvent('no_reply');
         continue;
       }
 
@@ -748,6 +1024,11 @@ async function watchCycle(run: WatchRun): Promise<void> {
         });
       }
 
+      // 发送之前再判一次运行归属（F51）：生成等待可达数分钟，等待期间监听被停止/重启则不再发送
+      if (currentWatch !== run || run.cancelRequested) {
+        addLog('info', `跟聊监听：发送前检查到监听已停止或已重启，「${convName}」的回复未发送`);
+        continue;
+      }
       const send = await camoufoxChatWatch('send', {
         name: open.name || convName,
         company: open.company || convCompany,
@@ -765,11 +1046,13 @@ async function watchCycle(run: WatchRun): Promise<void> {
         if (matched) {
           useDataStore.getState().updatePending(matched.id, { status: 'sent', error: '', replySentAt: Date.now(), hrRepliedFingerprint: fp });
         }
+        recordWatchEvent('replied', { text: reply.text, confirm: `camoufox-watch:${open.matchedBy || 'content'}` });
       } else {
         addChatLog({
           level: 'error', stage: 'ai_reply', jobTitle: matched?.job?.title || convName, company: convCompany,
           msg: `AI 回复发送失败：${send.message || send.error || '未知原因'}（下一轮会重试）`,
         });
+        recordWatchEvent('send_failed', { reason: String(send.message || send.error || 'unknown'), text: reply.text });
       }
     } catch (e: unknown) {
       addChatLog({ level: 'error', stage: 'system', jobTitle: convName, company: convCompany, msg: `跟聊处理异常：${getErrorMessage(e)}` });
@@ -906,7 +1189,7 @@ export const useAutoChatStore = create<AutoChatState>((set) => ({
 
   start: (scope?: AutoChatScope) => {
     if (currentRun || useAutoChatStore.getState().chatRunning) return;
-    const run: EngineRun = { token: ++nextRunToken, processedIds: new Set<string>(), cancelRequested: false };
+    const run: EngineRun = { token: ++nextRunToken, processedIds: new Set<string>(), cancelRequested: false, retryAfter: new Map() };
     currentRun = run; // 建立互斥（busy）：单一真值，null = 空闲
     const cfg = useSettingsStore.getState().config;
     // 预算同步到共享 pacer（内部夹到 SAFETY_LIMITS.MAX_ACTIONS_PER_MINUTE 硬上限；见审查 #22/#73）。
@@ -948,6 +1231,8 @@ export const useAutoChatStore = create<AutoChatState>((set) => ({
               // HR 已明确拒绝（AI 跟聊判定）的会话不再投递
               !p.hrRejectedAt &&
               !run.processedIds.has(p.id) &&
+              // 外部不可用/作废的延迟重试：未到期时排除，到期后自动重新纳入（F42）
+              (run.retryAfter.get(p.id) ?? 0) <= Date.now() &&
               !isDeliveryClaimed(p.id, String(p.job?.platform || 'boss')) &&
               platformEnabled(loopCfg, String(p.job?.platform || 'boss') as 'boss' | 'liepin' | 'zhaopin' | 'job51') &&
               // 定时投递 scope：仅处理本次任务圈定的平台（空/缺省 = 全部已启用平台）
@@ -1040,6 +1325,8 @@ export const useAutoChatStore = create<AutoChatState>((set) => ({
             await sleep(baseSec * 1000 * (0.7 + Math.random() * 0.6));
 
             const outcome = await chatJob(item, run);
+            // 结果落账：retry 移出已处理集合并写延迟重试时刻（F42）；其余不动
+            applyChatOutcome(run, item.id, outcome);
             if (outcome === 'success') {
               sentCount += 1;
               if (nowCfg.requireSingleJobValidation && !nowCfg.singleJobValidationCompletedAt) {
@@ -1099,7 +1386,7 @@ export const useAutoChatStore = create<AutoChatState>((set) => ({
       });
       return;
     }
-    const run: EngineRun = { token: ++nextRunToken, processedIds: new Set<string>(), cancelRequested: false };
+    const run: EngineRun = { token: ++nextRunToken, processedIds: new Set<string>(), cancelRequested: false, retryAfter: new Map() };
     currentRun = run;
     set({ chatRunning: true, activeChatId: item.id, progress: { index: 0, total: 1 } });
     void (async () => {

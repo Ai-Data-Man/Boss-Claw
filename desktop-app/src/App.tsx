@@ -342,7 +342,7 @@ export default function App() {
                       {key === 'tasks' && <Tasks />}
                       {key === 'schedule' && <ScheduleTasks />}
                       {key === 'stats' && <Stats />}
-                      {key === 'openclaw' && <OpenClaw />}
+                      {key === 'openclaw' && <OpenClaw isVisible={activeRoute === 'openclaw'} />}
                       {key === 'autochat' && <AutoChat />}
                       {key === 'assistant' && <JobAssistant />}
                       {key === 'mockInterview' && <MockInterview isVisible={activeRoute === 'mockInterview'} />}

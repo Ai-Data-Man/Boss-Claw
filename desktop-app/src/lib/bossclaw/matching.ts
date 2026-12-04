@@ -18,6 +18,7 @@ import { FIT_LEVEL_META, fitLevelFromScore, normalizeFitLevel, scoreForFitLevel,
 import { buildSchoolDisclosureRule, hasSchoolMention, resolveSchoolTier } from './schoolTier';
 import { allocateContextBudget, fitContextToTokens } from './contextBudget';
 import { prepareContextText } from './oversizedContext';
+import { currentAiRoute } from './aiRoute';
 import type { Decision } from './types';
 
 /**
@@ -239,6 +240,9 @@ async function buildAnalyzeContextParts(opts: {
   model: AppConfig['model'];
   /** 本次响应的输出上限（参与预算扣除，避免输入+输出超过窗口） */
   outputTokens: number;
+  /** 外部接管路由标记 / 模式代数（定制简历链路的求职信重写传入；岗位分析链路不传） */
+  route?: 'external';
+  modeEpoch?: number;
 }): Promise<AnalyzeContextParts> {
   const budget = allocateContextBudget(opts.model, ANALYZE_CONTEXT_WEIGHTS, {
     outputTokens: opts.outputTokens,
@@ -252,6 +256,8 @@ async function buildAnalyzeContextParts(opts: {
     focus: '与目标岗位相关的简历真实事实：教育背景、实习/工作经历、项目经历、技能栈、证书荣誉（保留具体公司/学校/项目/技术名称与数字）',
     cacheScope: 'job-analysis',
     purpose: '简历上下文',
+    route: opts.route,
+    modeEpoch: opts.modeEpoch,
   });
   return {
     jobJson: JSON.stringify(jobView).replace(/</g, '\\u003c').replace(/>/g, '\\u003e'),
@@ -310,7 +316,19 @@ export function normalizeApplicantGreeting(result: any, job: JobMeta, profile: P
  */
 export async function settleGreetingLength(
   current: string,
-  opts: { job: JobMeta; profile: Profile | null; resumeText: string; model: AppConfig['model']; greetingInstruction: string }
+  opts: {
+    job: JobMeta;
+    profile: Profile | null;
+    resumeText: string;
+    model: AppConfig['model'];
+    greetingInstruction: string;
+    /** 外部接管路由标记（随父路由，定制简历入口传入）；analyzeJob 的调用不传 */
+    route?: 'external';
+    /** 代答任务携带的岗位引用（定制简历入口传入） */
+    jobRef?: import('./agentAnswer').AgentAnswerJobRef;
+    /** 入队时的模式代数（定制简历入口传入） */
+    modeEpoch?: number;
+  }
 ): Promise<string> {
   const text = String(current || '');
   if (isGreetingLengthOk(text.length)) return text;
@@ -346,6 +364,10 @@ async function generateGreetingOnce(opts: {
   greetingInstruction: string;
   attempt: number;
   prevLen: number;
+  /** 外部接管路由标记 / 岗位引用 / 模式代数（定制简历链路传入；岗位分析链路不传） */
+  route?: 'external';
+  jobRef?: import('./agentAnswer').AgentAnswerJobRef;
+  modeEpoch?: number;
 }): Promise<string> {
   const retryNote =
     opts.attempt > 1
@@ -357,13 +379,17 @@ async function generateGreetingOnce(opts: {
     resolveSchoolTier(normalizeStringList(opts.profile?.facts?.education, 8), opts.resumeText)
   );
   const system = `你是求职者本人的第一人称打招呼语助手，不是招聘方。只能引用简历与职业画像中的真实事实；不得承诺薪资、到岗时间、面试时间或不存在的能力。\n\n${opts.greetingInstruction}${schoolRule}`;
-  // 与 analyzeJob 共用同一段上下文预算分配（口径统一，前缀缓存结构一致）
+  // 与 analyzeJob 共用同一段上下文预算分配（口径统一，前缀缓存结构一致）。
+  // 事实提炼的路由按「外部且无 Key」判定（D1/D18 与入口三段提炼同一公式，code review #4）：
+  // 有 Key 时提炼仍走 Key——正文重写才随父路由（external）
   const parts = await buildAnalyzeContextParts({
     job: opts.job,
     profile: opts.profile,
     resumeText: opts.resumeText,
     model: opts.model,
     outputTokens: 400,
+    route: opts.route === 'external' && !String(opts.model?.apiKey || '').trim() ? 'external' : undefined,
+    modeEpoch: opts.modeEpoch,
   });
   const user = `${untrustedJobSection(parts.jobJson)}\n\n职业画像：${parts.profileJson}\n\n简历：${parts.resume}${retryNote}\n\n请直接输出打招呼语文本（单行，不要 JSON、不要引号、不要解释）：`;
   const content = await callModel(
@@ -372,7 +398,11 @@ async function generateGreetingOnce(opts: {
       { role: 'user', content: user },
     ],
     opts.model,
-    { temperature: 0.7, maxTokens: 400, jsonMode: false, timeoutMs: 45000 }
+    {
+      temperature: 0.7, maxTokens: 400, jsonMode: false, timeoutMs: 45000,
+      route: opts.route, jobRef: opts.jobRef, modeEpoch: opts.modeEpoch,
+      purpose: '定制简历-求职信重写',
+    }
   );
   return String(content || '').trim();
 }
@@ -455,6 +485,53 @@ export async function analyzeJob(
       dimensions: local.dimensions,
     } as JobAnalysis;
   }
+  // 本地确定性兜底结果的唯一构造（早退与 catch 共用，7.1.7）：
+  // 复用上方已算好的 local 多维匹配（含硬约束/证据/缺口），打分口径与 AI 融合路径一致：
+  // 硬约束存在 → score ≤35 / reject；否则按四档区间（不推荐 <50 / 谨慎 50-64 / 匹配 65-80 / 推荐 >80）落档。
+  const localOnlyResult = (): JobAnalysis => {
+    const localOverall = local.dimensions.overall ?? 0;
+    const localScore = local.hardBlocks.length ? Math.min(localOverall, HARD_BLOCK_SCORE_CAP) : localOverall;
+    // 本地兜底同样产出档位（AI 未参与时，档位由本地确定性分反推，保证 UI 与分数一致）
+    const fallbackLevel = fitLevelFromScore(localScore);
+    const decision: Decision = fallbackLevel === 'unfit' ? 'reject' : fallbackLevel === 'cautious' ? 'cautious' : 'recommend';
+    const fallbackGaps = cleanGapList(local.gaps, profile, resumeText);
+    const reason = local.evidence.length
+      ? `本地规则分析：${local.evidence.slice(0, 2).join('；')}。`
+      : '本地规则分析：岗位与画像关联度较低。';
+    if (fallbackGaps.length) {
+      return {
+        score: Math.max(0, Math.min(100, Math.round(localScore))),
+        fitLevel: fallbackLevel,
+        decision,
+        hardBlocks: [...local.hardBlocks],
+        matchedEvidence: local.evidence,
+        gaps: fallbackGaps,
+        risks: [],
+        reason: `${reason}岗位要求${fallbackGaps.slice(0, 2).join('；')}。`,
+        greeting: fallbackApplicantGreeting(job, profile),
+        scoreSource: 'local' as const,
+        dimensions: local.dimensions,
+      };
+    }
+    return {
+      score: Math.max(0, Math.min(100, Math.round(localScore))),
+      fitLevel: fallbackLevel,
+      decision,
+      hardBlocks: [...local.hardBlocks],
+      matchedEvidence: local.evidence,
+      gaps: fallbackGaps,
+      risks: [],
+      reason,
+      greeting: fallbackApplicantGreeting(job, profile),
+      scoreSource: 'local' as const,
+      dimensions: local.dimensions,
+    };
+  };
+  // 外部接管且无 Key（路由为 local；model 为本次实际使用的模型，F58）：直接返回本地结果，
+  // 不发 AI、也不触发嵌套提炼（F25——为本地结果花提炼调用没有意义）。有 Key 时岗位分析照走 Key。
+  if (currentAiRoute('job-analysis', model) === 'local') {
+    return localOnlyResult();
+  }
   // 输入瘦身：简历原文 / 岗位描述 / 画像 三段按「模型上下文窗口 × 用量档位」分配预算后投喂
   // （旧实现是固定截简历 6000 字的硬编码字面量——大窗口模型白白浪费、小窗口模型仍有超窗风险；
   //  现口径统一在 contextBudget.ts，用户可在设置页声明窗口大小并切换 全满 / 40%）。
@@ -510,33 +587,7 @@ ${untrustedJobSection(parts.jobJson)}${localAnchorSection}`,
     }
   } catch (err: any) {
     // ---- 本地确定性兜底（AI 不可用）----
-    // 复用上方已算好的 local 多维匹配（含硬约束/证据/缺口），打分口径与 AI 融合路径一致：
-    // 硬约束存在 → score ≤35 / reject；否则按四档区间（不推荐 <50 / 谨慎 50-64 / 匹配 65-80 / 推荐 >80）落档。
-    const localOverall = local.dimensions.overall ?? 0;
-    const localScore = local.hardBlocks.length ? Math.min(localOverall, HARD_BLOCK_SCORE_CAP) : localOverall;
-    // 本地兜底同样产出档位（AI 未参与时，档位由本地确定性分反推，保证 UI 与分数一致）
-    const fallbackLevel = fitLevelFromScore(localScore);
-    const decision: Decision = fallbackLevel === 'unfit' ? 'reject' : fallbackLevel === 'cautious' ? 'cautious' : 'recommend';
-    const fallbackGaps = cleanGapList(local.gaps, profile, resumeText);
-    result = {
-      score: Math.max(0, Math.min(100, Math.round(localScore))),
-      fitLevel: fallbackLevel,
-      decision,
-      hardBlocks: [...local.hardBlocks],
-      matchedEvidence: local.evidence,
-      gaps: fallbackGaps,
-      risks: [],
-      reason: local.evidence.length
-        ? `本地规则分析：${local.evidence.slice(0, 2).join('；')}。`
-        : '本地规则分析：岗位与画像关联度较低。',
-      greeting: fallbackApplicantGreeting(job, profile),
-      scoreSource: 'local' as const,
-      dimensions: local.dimensions,
-    };
-    if (fallbackGaps.length) {
-      result.reason += `岗位要求${fallbackGaps.slice(0, 2).join('；')}。`;
-    }
-    return result as JobAnalysis;
+    return localOnlyResult();
   }
   // ---- 本地确定性结果与 AI 结果融合 ----
   // 1. 本地硬约束并入（去重）：AI 可能遗漏的确定性拦截（黑名单/地点排除/求职类型/学历经验/外部网申/面试方式）

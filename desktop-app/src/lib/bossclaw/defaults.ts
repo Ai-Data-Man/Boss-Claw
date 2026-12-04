@@ -171,6 +171,8 @@ export const DEFAULT_CONFIG: AppConfig = {
     },
   ],
   activeProfileId: DEFAULT_MODEL_PROFILE_ID,
+  // AI 来源模式默认现状（api）；接管只在 OpenClaw 页手动开启
+  jobAiMode: 'api',
 };
 
 export const DEFAULT_PROFILE: Profile | null = null;

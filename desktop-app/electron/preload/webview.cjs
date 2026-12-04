@@ -1074,8 +1074,10 @@ function currentChatSendInput(context) {
 
 // 发送按钮候选：只认「指定面板内、语义唯一」的文字发送控件。
 // 安全口径：找不到唯一目标就返回空数组（上层转 failed），绝不退回到页面全局按钮。
+// 候选选择器由 SEND_CLASS_SELECTOR 拼出（与 ui-eval 的发送硬拦截共用同一份类名单源，F55）：
+// 前面接 button/[role=button]、后面接 [aria-label]/[title]，语义与既有拼串一致。
 function textSendCandidates(root, input, header, messages) {
-  const selector = 'button,[role="button"],.send-message,[class*="send-message"],[class*="sendMessage"],.send-btn,.btn-send,[class*="sendBtn"],[class*="chat-send"],[aria-label],[title]';
+  const selector = 'button,[role="button"],' + SEND_CLASS_SELECTOR + ',[aria-label],[title]';
   const matches = all(selector, root).filter(el => {
     if (!chatSendVisible(el) || el === input || input.contains(el) || el.closest('[contenteditable],textarea,input')) return false;
     if ((header && header.contains(el)) || (messages && messages.contains(el))
@@ -3800,8 +3802,30 @@ ipcRenderer.on('platform-apply', (_e, arg) => {
 
 // ===== 通用 UI 接管（ui-eval）：仅 query/click/type/scroll 白名单，禁止任意脚本执行 / 跳转 =====
 const UV_TEXT_MAX = 120;
+// 发送类名选择器（I11、F45/F55）：BOSS「立即沟通」弹窗的发送是 <div class="send-message">（非 button）。
+// 它同时是下方 textSendCandidates 候选选择器的类名部分——**只有这串类名可作硬拦截条件**：
+// 候选选择器整串含 button/[role]/[aria-label]/[title]（普通元素也命中，命中后还要过文本筛选），
+// 把整串当「发送语义」会拒掉所有普通按钮。
+const SEND_CLASS_SELECTOR = '.send-message,[class*="send-message"],[class*="sendMessage"],.send-btn,.btn-send,[class*="sendBtn"],[class*="chat-send"]';
+// 发送语义词表（文本判定）：命中即视为发送控件。普通按钮、带 title/aria-label 的元素只走这一路。
+const UV_SEND_RE = /发送|投递|立即沟通|继续沟通|聊一聊|应聘/;
 function uvVisibleCheck(el) { try { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; } catch { return false; } }
 function uvText(el) { return String(el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, UV_TEXT_MAX); }
+// 动作所属控件：被点中的常是按钮内的图标/文字节点，取最近的交互祖先，没有则取自身（与 app 侧同口径）。
+function uvOwner(el) {
+  try { return el.closest('button,input,textarea,select,a[href],[role="button"],[role="checkbox"],[role="radio"],[role="switch"],[role="tab"],[role="menuitem"],label') || el; } catch { return el; }
+}
+// 发送语义判定（uv-eval click 分支的硬拦截）：被点中元素或其祖先命中发送类名 → 硬拦截；
+// 否则对「所属控件 + 被点中元素」的文本/aria-label/value/title 拼接做词表判定（F45）。
+function uvSendLike(el) {
+  if (!el) return false;
+  try {
+    if (el.matches(SEND_CLASS_SELECTOR) || (el.closest && el.closest(SEND_CLASS_SELECTOR))) return true;
+  } catch {}
+  const owner = uvOwner(el);
+  const textOf = (node) => [uvText(node), node.getAttribute && (node.getAttribute('aria-label') || ''), node.value || '', node.getAttribute && (node.getAttribute('title') || '')].join(' ');
+  return UV_SEND_RE.test(textOf(owner)) || UV_SEND_RE.test(textOf(el));
+}
 function uvPick(sel, label, index) {
   let nodes;
   if (typeof sel === 'string' && sel.trim()) {
@@ -3856,7 +3880,10 @@ ipcRenderer.on('ui-eval', (_e, arg) => {
     } else if (op === 'click') {
       const el = uvPick(selector, label, index);
       if (!el) res = { error: '未命中元素' };
-      else {
+      else if (uvSendLike(el)) {
+        // 发送语义硬拦截（I11）：网页上的发送/投递类点击不得经通用通道触发，改用专用动作（走安全引擎）
+        res = { error: '目标疑似发送/投递控件（' + (uvText(uvOwner(el)) || '无文字') + '）：请改用专用投递/发送动作' };
+      } else {
         // L-6：原实现把 `res = { ok: true }` 写在 catch 之后，点击抛错也会被覆盖成成功 →
         // 失败被静默上报为成功。成功路径才置 ok。
         try {

@@ -6,6 +6,11 @@
 import { discardPendingPersistWrites, persistFailureOf, getLatestPersistSnapshot } from './persistSafe';
 import { isQueueFileMode } from './bossclaw/queueMode';
 import { QUEUE_STORE_KEY, clearQueueStore, getQueueSnapshotText, importQueueData } from './bossclaw/queueRepo';
+import {
+  CONVERSATION_STORE_KEY,
+  clearConversationStore,
+  importConversationData,
+} from './bossclaw/conversationRepo';
 
 // ===== 存储键登记表（P2-03：单一事实来源）=====
 // 曾被三处重复维护（storage.ts BOSS_CLAW_KEYS / localBackup BACKUP_KEYS / clearAllData 硬编码），
@@ -46,6 +51,10 @@ export const STORAGE_KEYS: StorageKeySpec[] = [
   // 不在 localStorage 里。登记在这里是为了让导出/备份/清空三处共用同一份清单，
   // 具体读写由 lib/bossclaw/queueRepo.ts 接管（见下方各函数的 SPECIAL 分支）。
   { key: QUEUE_STORE_KEY, export: true, backup: true, clear: true },
+  // 跟聊会话记录（外部 Agent 接管，2026-12）：虚拟键 —— 数据实际位于 <userData>/conversations/，
+  // 读写由 lib/bossclaw/conversationRepo.ts 接管。导出/备份的快照文本由调用方先经 IPC 取得再传入
+  // （exportData 的 prefetched 参数 / localBackup 的收集器），保持同步函数签名（F12 同款约束）。
+  { key: CONVERSATION_STORE_KEY, export: true, backup: true, clear: true },
 ] as const;
 
 export const keysWhere = (pred: (s: StorageKeySpec) => boolean): string[] =>
@@ -96,12 +105,25 @@ export function stripResumeFromLegacyDataText(text: string): string {
   }
 }
 
-export function exportData(): string {
+/**
+ * 导出（同步签名不变）：会话记录的快照文本由调用方**先经 IPC 取得再传入**，且**必填**
+ * （code review #15——可省略时缺会话的导出仍「成功」，违反「导出取快照失败则中止」的约束；
+ * 导出按钮与回归都按失败处理）。缺参直接抛错，不产出文件。
+ */
+export function exportData(prefetched: { conversations: string }): string {
+  if (typeof prefetched?.conversations !== 'string' || !prefetched.conversations) {
+    throw new Error('导出缺少会话快照：请先经 getConversationSnapshotText() 取快照（失败时中止导出）');
+  }
   const data: Record<string, string | null> = {};
   for (const k of EXPORT_KEYS) {
     if (k === QUEUE_STORE_KEY && isQueueFileMode()) {
       // 虚拟键：队列在文件里，直接从 store 内存同步取一份完整快照（与导出时刻一致）
       data[k] = getQueueSnapshotText();
+      continue;
+    }
+    if (k === CONVERSATION_STORE_KEY) {
+      // 虚拟键：会话记录快照由调用方预取传入（必填，见函数头注释）
+      data[k] = prefetched.conversations;
       continue;
     }
     // issue #10：写失败期间 localStorage 是**旧快照**，此处若照读，导出出来的就是「回退版」，
@@ -192,6 +214,17 @@ export async function importData(json: string): Promise<{ ok: boolean; error?: s
   }
   // 解析成功：丢弃 persist 防抖窗口内残留的待写值，避免 reload 前的 pagehide flush 覆盖刚导入的数据
   discardPendingPersistWrites();
+  // 会话记录（虚拟键）：先写文件，失败整体中止——避免「其余键已导入、会话停在旧值」的半截状态
+  if (CONVERSATION_STORE_KEY in data) {
+    const text = data[CONVERSATION_STORE_KEY];
+    if (typeof text === 'string' && text.trim()) {
+      const r = await importConversationData(text);
+      if (!r.ok) return { ok: false, error: `会话记录导入失败：${r.error || '未知错误'}` };
+    } else if (text == null) {
+      await clearConversationStore();
+    }
+    delete data[CONVERSATION_STORE_KEY];
+  }
   try {
     for (const k of EXPORT_KEYS) {
       if (k === QUEUE_STORE_KEY && isQueueFileMode()) continue; // 已由 importQueueData 写入文件
@@ -216,6 +249,8 @@ export async function clearAllData(): Promise<void> {
   for (const k of LEGACY_KEYS) localStorage.removeItem(k);
   // issue #10：队列文件必须同批删除，否则清空后重新启动会从文件里读回整份队列
   await clearQueueStore();
+  // 会话记录目录同批删除（清空即挂起写入，F46——到界面重载之前不再有任何写入进 IPC）
+  await clearConversationStore();
 }
 
 // ===== 本地存储用量（issue #10）=====

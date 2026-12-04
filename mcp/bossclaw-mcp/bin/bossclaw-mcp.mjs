@@ -1,13 +1,33 @@
 #!/usr/bin/env node
 // bin/bossclaw-mcp.mjs —— BossClaw MCP 服务入口（stdio）
-// 用法：node bin/bossclaw-mcp.mjs
+// 用法：node bin/bossclaw-mcp.mjs                              启动 stdio 服务（MCP 客户端拉起）
+//       node bin/bossclaw-mcp.mjs --print-config [zcode]       打印现成注册片段后退出（注册前用，不进服务）
 // 环境变量：
 //   BOSSCLAW_REPO      覆盖仓库根路径（默认由本文件位置推导）
 //   BOSSCLAW_USERDATA  覆盖 Electron userData 目录（默认 %APPDATA%/BossClaw）
 //   BOSSCLAW_MCP_DEBUG 置 1 时把 stderr 日志也写一份到 mcp/bossclaw-mcp/mcp-debug.log
+import os from 'node:os';
+import path from 'node:path';
 import { createServer } from '../src/server.mjs';
 import { allTools, validateTools } from '../src/tools/index.mjs';
-import { DESKTOP_DIR, PATHS, readControlBridgeInfo } from '../src/context.mjs';
+import { DESKTOP_DIR, PATHS, readControlBridgeInfo, mcpServerConfig } from '../src/context.mjs';
+
+// 现成注册片段：node 与入口都按本机绝对路径生成（ZCode 不展开模板、strict schema），
+// 用法提示走 stderr、JSON 走 stdout，便于 `--print-config zcode > snippet.json`。
+const printConfigAt = process.argv.indexOf('--print-config');
+if (printConfigAt >= 0) {
+  const next = process.argv[printConfigAt + 1];
+  const target = next && !next.startsWith('-') ? next : '';
+  const usage = target === 'zcode'
+    ? [
+        `ZCode 用户级注册：把下面 JSON 的 mcp.servers.bossclaw 合并进 ${path.join(os.homedir(), '.zcode', 'cli', 'config.json')}，重开会话（Settings → MCP 应显示已连接）。`,
+        '工作区级：同一条目写进 <仓库>/.zcode/config.json 的 mcp.servers（用户级同名条目优先）。',
+      ]
+    : ['通用 stdio 注册：把下面 JSON 的 mcpServers.bossclaw 合并进客户端的 MCP 配置（如 ~/.workbuddy/mcp.json）。'];
+  process.stderr.write(`${usage.join('\n')}\n`);
+  // Windows 上管道写入是异步的：等 flush 回调再退，避免 process.exit 截断 JSON
+  process.stdout.write(`${JSON.stringify(mcpServerConfig(target), null, 2)}\n`, () => process.exit(0));
+}
 
 const { ok, problems, count } = validateTools();
 if (!ok) {
@@ -41,6 +61,11 @@ const instructions = [
   '  回填内容仍要过应用既有校验链（事实 / 口吻 / 校名披露 / 招呼语长度截断等）。',
   '  代答组发送工具 bossclaw_agent_send 仅在应用内已开启「全自动」（executionMode=auto）时可用，',
   '  走 webview 链路并复用应用自带安全投递引擎（deliverySendNow）；review 模式一律拒绝，只能草拟+人工发送。',
+  '',
+  '在场（后台监听）——应用不会主动调用 agent：',
+  '  需要持续在场（接管跟聊回复 / 定制简历）时，调 bossclaw_agent_wake 取「后台监听命令 + 循环协议」：',
+  '  用后台命令运行它给出的命令（本机绝对路径）；脚本领到任务即退出并唤醒你，逐条回填/放弃后重新拉起，循环。',
+  '  不要用 bossclaw_agent_tasks 长轮询代替在场。',
   '',
   '硬性约束（不可违反）：',
   '  · 不绕过验证码 / 速率限制；不自动批量投递；不代替用户确认文字气泡；',

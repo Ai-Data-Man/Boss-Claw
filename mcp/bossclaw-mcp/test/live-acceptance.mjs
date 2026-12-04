@@ -115,7 +115,7 @@ try {
 
   const list = await rpc('tools/list');
   const tools = list.result?.tools || [];
-  record('tools/list', tools.length === 8, `${tools.length} 个工具`);
+  record('tools/list', tools.length === 10, `${tools.length} 个工具`);
 
   // ---- 3) 应用控制类（实时；需要应用以控制桥运行）----
   const status = await tool('bossclaw_app_status');

@@ -82,6 +82,7 @@ import {
   type CustomSkillFields,
 } from '@/lib/bossclaw/skills';
 import { exportData, importData, clearAllData } from '@/lib/storage';
+import { getConversationSnapshotText } from '@/lib/bossclaw/conversationRepo';
 import { clearMockInterviewAll, exportMockSessions } from '@/lib/bossclaw/mockInterviewRepo';
 import { formatSpeechBytes } from '@/lib/bossclaw/mockInterviewVoice';
 import { useDataStore } from '@/store/useDataStore';
@@ -639,8 +640,20 @@ export default function Settings({ isVisible = true }: { isVisible?: boolean }) 
     };
   }, [config.model.baseUrl]);
 
-  const onExport = () => {
-    const json = exportData();
+  const onExport = async () => {
+    // 会话记录（虚拟键）：先经 IPC 取快照再进入同步导出。取快照失败 → 中止，不产出
+    // 缺少会话记录的文件；有损坏文件被跳过 → 照常导出并告知跳过数量。
+    let conversations: string | undefined;
+    let skipped = 0;
+    try {
+      const snap = await getConversationSnapshotText();
+      conversations = snap.text;
+      skipped = snap.skipped;
+    } catch (e) {
+      message.error('导出中止：会话记录快照失败（' + String((e as Error)?.message || e) + '）');
+      return;
+    }
+    const json = exportData({ conversations });
     const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -648,7 +661,7 @@ export default function Settings({ isVisible = true }: { isVisible?: boolean }) 
     a.download = `bossclaw-backup-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
-    message.success('已导出数据备份');
+    message.success('已导出数据备份' + (skipped > 0 ? `（会话记录有 ${skipped} 个损坏文件被跳过）` : ''));
   };
 
   // 保存「达标岗位」数据到本地：从工作台队列收集评分达标的岗位 → 按「每日一个新文件」写入本地磁盘。
@@ -771,7 +784,7 @@ export default function Settings({ isVisible = true }: { isVisible?: boolean }) 
       content:
         '将删除简历原文、职业画像、投递方向、任务记录与全部设置（包括 LLM 配置），' +
         '以及 <userData>/queue/ 下的岗位队列文件（issue #10 起队列不再放在 localStorage）。' +
-        '并删除 <userData>/mock-interview/ 下的全部模拟面试记录、题库（含你导入/自建的题库与索引缓存）。' +
+        '并删除 <userData>/mock-interview/ 下的全部模拟面试记录、题库（含你导入/自建的题库与索引缓存）、<userData>/conversations/ 下的全部跟聊会话记录。' +
         voiceLine +
         '此操作不可恢复，建议先分别导出「JSON 备份」与「面试记录」。',
       okText: '确认清空',
@@ -961,7 +974,8 @@ export default function Settings({ isVisible = true }: { isVisible?: boolean }) 
       ),
       children: (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-          <div className="settings-section-card">
+          {/* 执行模式卡：发送权限总闸，加受保护标记（agent 通用点击不得切换，I11） */}
+          <div className="settings-section-card" data-agent-protected>
             <div className="settings-section-header">
               <div className="settings-section-header__title">
                 <div className="section-icon-box">
@@ -1803,7 +1817,9 @@ export default function Settings({ isVisible = true }: { isVisible?: boolean }) 
       ),
       children: (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-          <div className="settings-section-card">
+          {/* 模型管理卡：新增/设为当前/编辑/删除/测试连接等控件所在（F44——这些动作直接写 config.model
+              与条目、不经 patchConfig；加受保护标记挡住 agent 的通用界面接管） */}
+          <div className="settings-section-card" data-agent-protected>
             <div className="settings-section-header">
               <div className="settings-section-header__title">
                 <div className="section-icon-box">

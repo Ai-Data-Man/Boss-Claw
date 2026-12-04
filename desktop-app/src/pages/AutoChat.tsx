@@ -382,8 +382,8 @@ export default function AutoChat() {
       <div className="autochat-grid">
         {/* ===== 左侧主区域 (Main Console Stage) ===== */}
         <div className="autochat-main">
-          {/* 隐身引擎控制卡片 */}
-          <Card size="small" className="setting-card">
+          {/* 隐身引擎控制卡片（开始批量沟通/停止沟通等授权控件：受保护标记，agent 通用点击不得触发，I11） */}
+          <Card size="small" className="setting-card" data-agent-protected>
             <div className="autochat-control-bar">
               <span className="autochat-control-label">隐身引擎投递控制</span>
               <div className="autochat-actions">
@@ -718,7 +718,7 @@ export default function AutoChat() {
                 </div>
                 <div className="setting-row__desc">常驻 BOSS 会话页扫描全部 HR 会话，有新消息即结合聊天记录自动回复（不占用当日投递上限）</div>
               </div>
-              <div className="setting-row__control"><Switch checked={watchRunning} onChange={(v) => { void handleToggleWatch(v); }} /></div>
+              <div className="setting-row__control" data-agent-protected><Switch checked={watchRunning} onChange={(v) => { void handleToggleWatch(v); }} /></div>
             </div>
 
             {/* 图片简历 2x2 缩略图网格 */}

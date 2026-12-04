@@ -251,31 +251,35 @@ export default function ModelProfileModal({ open, profileId, gatewayModels, onCl
         step === 'provider'
           ? null
           : [
-              <Button key="test" icon={<ExperimentOutlined />} loading={testing} onClick={doTest}>
+              // F54：弹窗 footer 与 children 不在同一个普通元素之下，标记须分别落在两处；
+              // 底部按钮（测试连接/取消/保存）逐个带受保护标记，agent 的通用点击/提交不得触发
+              <Button key="test" icon={<ExperimentOutlined />} loading={testing} onClick={doTest} data-agent-protected>
                 测试连接
               </Button>,
-              <Button key="cancel" onClick={onClose}>
+              <Button key="cancel" onClick={onClose} data-agent-protected>
                 取消
               </Button>,
-              <Button key="ok" type="primary" onClick={onSave}>
+              <Button key="ok" type="primary" onClick={onSave} data-agent-protected>
                 {editing ? '保存' : '添加'}
               </Button>,
             ]
       }
     >
-      {step === 'provider' ? (
-        <div className="mp-provider-grid">
-          {providerKeys.map((p) => (
-            <button key={p} type="button" className="mp-provider-card" onClick={() => pickProvider(p)}>
-              <span className="mp-provider-card__name">{PROVIDER_DEFAULTS[p].label}</span>
-              <span className="mp-provider-card__host">
-                {p === 'custom' ? 'OpenAI 兼容' : hostOf(PROVIDER_DEFAULTS[p].baseUrl)}
-              </span>
-            </button>
-          ))}
-        </div>
-      ) : (
-        <div className="mp-form">
+      {/* F54：表单/服务商选择整体包一层受保护标记（uiType 写请求地址与 API Key 也被挡住） */}
+      <div data-agent-protected>
+        {step === 'provider' ? (
+          <div className="mp-provider-grid">
+            {providerKeys.map((p) => (
+              <button key={p} type="button" className="mp-provider-card" onClick={() => pickProvider(p)}>
+                <span className="mp-provider-card__name">{PROVIDER_DEFAULTS[p].label}</span>
+                <span className="mp-provider-card__host">
+                  {p === 'custom' ? 'OpenAI 兼容' : hostOf(PROVIDER_DEFAULTS[p].baseUrl)}
+                </span>
+              </button>
+            ))}
+          </div>
+        ) : (
+          <div className="mp-form">
           <div className="mp-row">
             <span className="field-label">模型名称（展示用）</span>
             <Input
@@ -488,8 +492,9 @@ export default function ModelProfileModal({ open, profileId, gatewayModels, onCl
               保存前可先点「测试连接」：会用上面的地址与 Key 发一次真实请求（消耗少量 Token）。
             </div>
           )}
-        </div>
-      )}
+          </div>
+        )}
+      </div>
     </Modal>
   );
 }

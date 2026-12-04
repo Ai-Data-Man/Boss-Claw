@@ -1625,10 +1625,18 @@ def chat_greeting(job_id: str, greeting: str, os_name: str | None = None,
 
         # A panel must supply comparable identity evidence, not a recommendation
         # elsewhere in the document. Missing evidence is not permission to send.
-        target_error = _chat_target_error(expected, _chat_header_identity(target_page, require_marked=True))
+        header_identity = _chat_header_identity(target_page, require_marked=True)
+        target_error = _chat_target_error(expected, header_identity)
         if target_error:
             save_cookies(page.context)
             return target_error
+        # 会话身份回传（2026-12 会话记录）：把已核验的聊天头部身份带给渲染层——
+        # 批量路径的会话键必须由它构造（F59），用岗位元数据会把同公司不同 HR 的会话合并、
+        # 或与监听路径按真实会话名入账的记录分裂成两份。
+        conv_identity = {
+            "conversationName": str(header_identity.get("recruiter") or ""),
+            "conversationCompany": str(header_identity.get("company") or ""),
+        }
 
         # Step 5.6: 只读巡检（mode='check'）——不发送任何消息，仅回传 HR 最新消息与完整对话历史，
         # 供渲染层「AI 跟聊监听」生成多轮回复后走 mode='reply' 发送。
@@ -1640,6 +1648,7 @@ def chat_greeting(job_id: str, greeting: str, os_name: str | None = None,
                     "hasHrMessage": hr_ctx.get('count', 0) > 0,
                     "hrLastMessage": hr_ctx.get('last', ''),
                     "hrHistory": hr_ctx.get('history') or [],
+                    **conv_identity,
                     "message": "巡检完成（未发送）"}
 
         # Step 5.7: 判断会话状态（对齐 ghost-job unanswered()）：
@@ -1655,10 +1664,12 @@ def chat_greeting(job_id: str, greeting: str, os_name: str | None = None,
                     return {"ok": False, "code": 700, "needsReply": True, "hasHrMessage": True,
                             "hrLastMessage": hr_ctx.get('last', ''),
                             "hrHistory": hr_ctx.get('history') or [],
+                            **conv_identity,
                             "message": "HR 已发来消息，进入 AI 跟聊回复", "sent": False}
                 save_cookies(page.context)
                 return {"ok": False, "code": 701, "alreadyChatted": True, "sent": False,
                         "hrHistory": hr_ctx.get('history') or [],
+                        **conv_identity,
                         "message": "已与该 HR 建立会话且无需回复，跳过重复打招呼"}
 
         # Step 6-9: 真实输入并发送（发送前快照 → 类人逐字输入 → 发送 → 稳定气泡确认）

@@ -135,3 +135,51 @@ export function notifyHrReply(args: HrReplyNotifyArgs): boolean {
   }
   return notifySystem('HR 新消息', `${head}${preview}`, clickAction);
 }
+
+// ===== 外部 Agent 不可用提醒（外部接管，2026-12；R12）=====
+
+/** 同一会话两条「外部不可用」提醒的最小间隔（毫秒）：30 分钟内只提醒一次 */
+export const AGENT_UNAVAILABLE_AGGREGATE_MS = 30 * 60 * 1000;
+
+/** 会话 → 上次「外部不可用」提醒时刻（模块级内存态，重启即清，不持久化） */
+const agentUnavailableNotifiedAt = new Map<string, number>();
+
+/** 清空聚合状态（回归测试用） */
+export function resetAgentUnavailableNotifyState(): void {
+  agentUnavailableNotifiedAt.clear();
+}
+
+export interface AgentUnavailableNotifyArgs {
+  /** 会话聚合键（hrReplyConvKey 生成）；为空视为无法聚合，不提醒 */
+  convKey?: string;
+  /** 通知点击跳转用：会话显示名（HR 名或会话名） */
+  conversation?: string;
+  jobTitle?: string;
+  hrName?: string;
+  /** 不可用原因（offline / timeout / cancelled / invalid） */
+  reason?: string;
+}
+
+/**
+ * 外部 Agent 未完成有效生成的提醒：跟聊未回复时让使用者知道（不发送是设计行为，不是故障静默）。
+ * 只受 systemNotify 主开关约束（没有独立子开关）；点击动作与 notifyHrReply 相同（open-autochat）。
+ * 返回是否真的发出了通知。
+ */
+export function notifyAgentUnavailable(args: AgentUnavailableNotifyArgs): boolean {
+  if (!systemNotifyEnabled()) return false;
+  const convKey = String(args.convKey || '').trim();
+  if (!convKey) return false;
+  const now = Date.now();
+  const last = agentUnavailableNotifiedAt.get(convKey) || 0;
+  if (now - last < AGENT_UNAVAILABLE_AGGREGATE_MS) return false;
+  agentUnavailableNotifiedAt.set(convKey, now);
+  const hrName = String(args.hrName || args.conversation || '').trim();
+  const who = [String(args.jobTitle || '').trim(), hrName].filter(Boolean).join(' · ');
+  const head = who ? `${who}：` : '';
+  const reasonText = String(args.reason || '').trim();
+  const reason = reasonText ? `（原因：${reasonText}）` : '';
+  return notifySystem('外部 Agent 未回应，本轮未回复', `${head}${reason}下一轮会自动重试。`, {
+    kind: 'open-autochat',
+    conversation: String(args.conversation || '').trim(),
+  });
+}

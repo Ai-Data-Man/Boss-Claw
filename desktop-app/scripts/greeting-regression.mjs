@@ -26,6 +26,7 @@ async function loadGreetingModule() {
       contents: [
         "export * from './src/lib/bossclaw/schoolTier.ts';",
         "export { fallbackApplicantGreeting } from './src/lib/bossclaw/matching.ts';",
+        "export { parseReplyDecision } from './src/lib/bossclaw/greetings.ts';",
       ].join('\n'),
       resolveDir: root,
       sourcefile: 'greeting-regression-entry.ts',
@@ -53,7 +54,7 @@ function check(name, actual, expected) {
 }
 
 const { mod, cleanup } = await loadGreetingModule();
-const { resolveSchoolTier, hasSchoolMention, buildSchoolDisclosureRule, fallbackApplicantGreeting } = mod;
+const { resolveSchoolTier, hasSchoolMention, buildSchoolDisclosureRule, fallbackApplicantGreeting, parseReplyDecision } = mod;
 
 // ===== 一、院校层级判定（resolveSchoolTier）=====
 check('985：北京大学 → 允许写校名', resolveSchoolTier(['北京大学 计算机科学与技术 本科']).allowSchoolName, true);
@@ -118,6 +119,21 @@ const profileWith985 = {
   hardConstraints: { degree: '本科', employmentTypes: ['实习'], experience: '在校' },
 };
 check('985 兜底模板保留校名', /北京大学/.test(fallbackApplicantGreeting(job, profileWith985)), true);
+
+// ===== 五、跟聊决策解析（parseReplyDecision，F6）=====
+// callModel JSON 模式返回的是已解析对象：此前 generateReply 把它 String() 成 "[object Object]"，
+// 解析函数按「非 JSON：整体当普通回复」降级后，该串能通过口吻校验并被外发给 HR（F6）。此处锁行为。
+check('对象输入取字段', parseReplyDecision({ outcome: 'continue', reply: '您好，我对该岗位很感兴趣', send_resume: false, interview: false })?.reply, '您好，我对该岗位很感兴趣');
+check('对象输入 outcome 缺省归一为 continue', parseReplyDecision({ reply: '想进一步了解岗位' })?.outcome, 'continue');
+check('对象输入缺 reply → 空正文（非严格）', parseReplyDecision({ outcome: 'continue' })?.reply, '');
+check('对象输入 reply 为对象 → null', parseReplyDecision({ reply: { a: 1 } }), null);
+check('对象输入 reply 为数字 → null', parseReplyDecision({ reply: 42 }), null);
+check('围栏 JSON 字符串照常解析', parseReplyDecision('```json\n{"outcome":"hr_rejected","reply":""}\n```')?.outcome, 'hr_rejected');
+check('字符串 JSON 照常取字段', parseReplyDecision('{"outcome":"declined","reply":"暂不考虑"}')?.outcome, 'declined');
+check('字符串 JSON reply 非字符串 → null', parseReplyDecision('{"reply":{"a":1}}'), null);
+check('普通文本整体当回复', parseReplyDecision('您好，请问岗位还在招吗？')?.reply, '您好，请问岗位还在招吗？');
+check('空字符串 → null', parseReplyDecision(''), null);
+check('null → null', parseReplyDecision(null), null);
 
 cleanup();
 

@@ -2311,6 +2311,63 @@ safeHandle('jc:queue-usage', async () => {
   }
 });
 
+// ===== 跟聊会话记录仓储（外部 Agent 接管，2026-12；主进程持有，渲染层只经 IPC 读写）=====
+// 写失败只返回错误码；外部 Agent 经控制桥只读动作 conversationList / conversationRead 按会话读取。
+const { createConversationStore } = require('./conversationStore.cjs');
+let conversationStore = null;
+function getConversationStore() {
+  if (!conversationStore) conversationStore = createConversationStore(app.getPath('userData'));
+  return conversationStore;
+}
+
+safeHandle('jc:conversation-append', async (_event, input) => {
+  try {
+    return await getConversationStore().append(input);
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+});
+
+safeHandle('jc:conversation-list', async (_event, opts) => {
+  try {
+    return getConversationStore().list(opts || {});
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+});
+
+safeHandle('jc:conversation-read', async (_event, opts) => {
+  try {
+    return getConversationStore().read(opts || {});
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+});
+
+safeHandle('jc:conversation-export', async () => {
+  try {
+    return await getConversationStore().exportAll();
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+});
+
+safeHandle('jc:conversation-import', async (_event, text) => {
+  try {
+    return await getConversationStore().importAll(text);
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+});
+
+safeHandle('jc:conversation-clear', async () => {
+  try {
+    return await getConversationStore().clear();
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+});
+
 // ===== 模拟面试：会话文件仓储（主进程持有；渲染层只经 IPC 读写，不接受任意路径）=====
 // 与 localStorage 备份体系完全解耦：面试记录是「用户产出内容」，每次变更即写文件。
 safeHandle('jc:mock-interview-list', async () => mockInterviewRepo.list());
@@ -2952,6 +3009,15 @@ ipcMain.on('jc:tray-prefs-set', (_event, prefs) => {
 ipcMain.handle('jc:notify', (_event, payload) => {
   if (!trayPrefs.notify) return { ok: false, skipped: 'disabled' };
   return showSystemNotification(payload?.title, payload?.body, payload?.clickAction);
+});
+
+// 控制桥状态（只读，不含令牌）：OpenClaw 页接管卡片用。桥未启动时也能如实返回开启判定。
+ipcMain.handle('jc:control-bridge-status', () => {
+  if (controlBridge && typeof controlBridge.status === 'function') {
+    try { return { ok: true, status: controlBridge.status() }; } catch { /* 落到下方兜底 */ }
+  }
+  const enablement = resolveEnablement();
+  return { ok: true, status: { ...enablement, listening: false, port: null, info: null } };
 });
 
 // 检查 BOSS 直聘登录态：以 webview 持久化会话（persist:bossclaw）中的 wt2 主会话 cookie 为准。

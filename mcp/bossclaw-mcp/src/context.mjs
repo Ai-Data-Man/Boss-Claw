@@ -69,7 +69,9 @@ export const MODE = process.env.BOSSCLAW_REPO
 
 /**
  * 应用目录：
- *   installed → <安装根>/resources/app（打包后的应用目录，含 electron/dist/node_modules）
+ *   installed → <安装根>/resources/app（未打包的应用目录）；asar 打包（本项目默认构建）下它只是
+ *               app.asar 文件、**目录不存在**，此时返回安装根——本值同时用作 bossclaw_app_start 的
+ *               spawn cwd，cwd 不存在时 Node 在 Windows 上报 spawn ENOENT（且发生在 force 结束旧实例之后）
  *   dev       → <仓库根>/desktop-app
  *   custom    → 优先 desktop-app，其次 resources/app。
  */
@@ -82,7 +84,7 @@ function resolveDesktopDir() {
     } catch {
       /* 继续 */
     }
-    return ra;
+    return REPO_ROOT;
   }
   if (MODE === 'custom') {
     try {
@@ -178,6 +180,31 @@ export const PATHS = {
     webview: path.join(USERDATA_DIR, 'bossclaw-webview-diag.log'),
   },
 };
+
+// ===========================================================================
+// MCP 入口 / 唤醒脚本的本机绝对路径与现成注册片段
+// ===========================================================================
+
+/** 本服务入口（stdio）与唤醒脚本：注册片段、后台监听命令都按它拼——不依赖 PATH 与 cwd */
+export const MCP_ENTRY = path.resolve(__dirname, '..', 'bin', 'bossclaw-mcp.mjs');
+export const AGENT_WAKE = path.resolve(__dirname, '..', 'bin', 'agent-wake.mjs');
+
+/** 注册片段里的请求超时：覆盖长轮询上限（55s + 余量）与普通动作的 90s；MCP 客户端默认 30s 不够用 */
+export const MCP_TIMEOUT_MS = 90_000;
+
+/**
+ * 现成注册片段（`--print-config` 打印，不手填占位符）。
+ * target='zcode' → `~/.zcode/cli/config.json` 的 `mcp.servers` 形态。ZCode 的服务条目是 strict schema
+ *   （多一个未知键整条被丢弃）且**不展开 `${...}` 模板**，所以 node 与入口都给绝对路径。
+ * 其余客户端（WorkBuddy / Cursor 等）用通用 `mcpServers` 形态。
+ */
+export function mcpServerConfig(target) {
+  const entry = { command: process.execPath, args: [MCP_ENTRY] };
+  if (target === 'zcode') {
+    return { mcp: { servers: { bossclaw: { type: 'stdio', ...entry, timeoutMs: MCP_TIMEOUT_MS } } } };
+  }
+  return { mcpServers: { bossclaw: { ...entry, env: {} } } };
+}
 
 // ===========================================================================
 // 安装版应用探测（打包后的 BossClaw.exe，如 <安装目录>\BossClaw.exe）
