@@ -138,6 +138,56 @@ try {
     eq('解析：输出模态', m31.outputModalities.join(','), 'text');
     eq('解析：工具调用声明', m31.toolCall, true);
     eq('解析：展示名', m31.displayName, 'Model-A');
+    eq('解析：顶层形态缺 thinkingFormat → 空串', m31.thinkingFormat, '');
+    eq('解析：顶层形态缺 thinkingCanDisable → 默认可关', m31.thinkingCanDisable, true);
+
+  // ===== B2. capabilities 嵌套形态（实测 111.228.54.166 网关，2026-12-05）=====
+  // 该网关把能力放在嵌套 capabilities 里，顶层只有镜像的 context_length/max_completion_tokens。
+  // 修复前解析器只读顶层 → reasoning 恒 false → 思考开关被禁用（用户「模型明明支持思考却不让配」）。
+  const nested = parseModelEntry({
+    id: 'deepseek-v4.1-flash-eco',
+    object: 'model',
+    owned_by: 'combo',
+    capabilities: {
+      vision: true,
+      tools: true,
+      reasoning: true,
+      thinkingFormat: 'deepseek',
+      thinkingCanDisable: true,
+      thinkingRange: null,
+      contextWindow: 1000000,
+      maxOutput: 128000,
+    },
+    context_length: 1000000,
+    max_completion_tokens: 128000,
+  });
+  ok('嵌套：条目被识别', nested !== null);
+  if (nested) {
+    eq('嵌套：reasoning 从 capabilities 读取', nested.reasoning, true);
+    eq('嵌套：contextWindow 从 capabilities 兜底', nested.contextWindow, 1000000);
+    eq('嵌套：toolCall 从 capabilities.tools 读取', nested.toolCall, true);
+    eq('嵌套：thinkingFormat 透传', nested.thinkingFormat, 'deepseek');
+    eq('嵌套：thinkingCanDisable 透传', nested.thinkingCanDisable, true);
+    eq('嵌套：无等级声明 → 空档位', nested.reasoningLevels.length, 0);
+  }
+  // 顶层优先、嵌套兜底（既有顶层形态不被嵌套改写）
+  const both = parseModelEntry({ id: 'x', reasoning: false, capabilities: { reasoning: true } });
+  eq('嵌套：顶层优先于嵌套（不改变既有网关行为）', both?.reasoning, false);
+  const nestedOnly = parseModelEntry({ id: 'y', capabilities: { reasoning: false } });
+  eq('嵌套：仅嵌套声明 false 也如实读取', nestedOnly?.reasoning, false);
+  const capsNotObject = parseModelEntry({ id: 'z', capabilities: 'oops', reasoning: true });
+  eq('嵌套：capabilities 非对象时按顶层解析', capsNotObject?.reasoning, true);
+
+  // thinkingFormat / thinkingCanDisable → 思考档案联动
+  const deepseekFmt = thinkingProfileFromDiscovered({ reasoning: true, reasoningLevels: ['low', 'high'], thinkingFormat: 'deepseek', thinkingCanDisable: true });
+  eq('联动：deepseek 格式 on 片段', JSON.stringify(deepseekFmt.on), JSON.stringify({ thinking: { type: 'enabled' } }));
+  eq('联动：deepseek 格式 off 片段', JSON.stringify(deepseekFmt.off), JSON.stringify({ thinking: { type: 'disabled' } }));
+  eq('联动：deepseek 格式强度档', deepseekFmt.efforts.join(','), 'low,high');
+  const noDisable = thinkingProfileFromDiscovered({ reasoning: true, thinkingCanDisable: false, reasoningLevels: ['low'] });
+  eq('联动：thinkingCanDisable=false → always-on', noDisable.mode, 'always-on');
+  eq('联动：always-on 没有 off 写法', noDisable.off, null);
+  const genericFmt = thinkingProfileFromDiscovered({ reasoning: true });
+  eq('联动：无 format 声明 → 通用写法仍 toggleable', genericFmt.mode, 'toggleable');
   }
 
   const nonReasoning = parseModelEntry({
