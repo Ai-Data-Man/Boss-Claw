@@ -2320,6 +2320,9 @@ function getConversationStore() {
   return conversationStore;
 }
 
+// LLM 出网请求底层（自签名 CA 支持 + 异步占位网关的流式聚合降级，2026-12-05）
+const llmNet = require('./llmNet.cjs');
+
 safeHandle('jc:conversation-append', async (_event, input) => {
   try {
     return await getConversationStore().append(input);
@@ -2909,74 +2912,111 @@ safeHandle('jc:fetch-url', async (_event, url) => {
 // 渲染层不再直连 provider（规避部分端点 CORS 失败、统一主进程超时/错误口径），经此转发。
 // M-1：允许本机地址（本地模型服务如 Ollama），但**公网必须 https**（防 API Key 明文传输）；
 //     响应体加 32MB 上限（L-2），避免超大响应撑爆主进程内存。
-safeHandle('jc:llm-proxy', async (_event, url, payload, apiKey, timeoutMs = 90000) => {
+// 自签名网关（2026-12-05）：模型配置可带 caPem（网关 CA 证书 PEM）→ llmNet.requestOutbound 走
+// node:https 并以该 PEM 为附加信任锚（仍严格校验）；识别到「异步占位」响应（finish_reason
+// in_progress + 空 content）时自动改发 stream:true 并在主进程聚合成非流式形状，渲染层零改动。
+safeHandle('jc:llm-proxy', async (_event, url, payload, apiKey, timeoutMs = 90000, caPem = '') => {
   const chk = outboundUrlCheck(url, { allowLoopback: true, requireHttpsOffLoopback: true });
   if (!chk.ok) return { ok: false, status: 0, text: '', error: chk.error };
   const target = chk.url;
   // P1-11：apiKey 从网页复制常带尾部空格/换行，trim 后再拼 Authorization 头，
   // 否则 fetch 会抛 `TypeError: Invalid value` 且被下面 catch 吞成模糊的失败信息。
   const key = String(apiKey || '').trim();
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), Math.max(1000, Number(timeoutMs) || 90000));
+  const pem = String(caPem || '').trim();
+  const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` };
+  const bodyText = typeof payload === 'string' ? payload : JSON.stringify(payload);
+  const timeout = Math.max(1000, Number(timeoutMs) || 90000);
+  const send = (body) => {
+    if (pem) {
+      return llmNet.requestOutbound({ url: target, method: 'POST', headers, body, timeoutMs: timeout, caPem: pem });
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeout);
+    return fetch(target, { method: 'POST', headers, body, signal: ctrl.signal })
+      .then(async (r) => ({ ok: r.ok, status: r.status, text: await readResponseTextCapped(r) }))
+      .finally(() => clearTimeout(timer));
+  };
   try {
-    const res = await fetch(target, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
-      body: typeof payload === 'string' ? payload : JSON.stringify(payload),
-      signal: ctrl.signal,
-    });
-    const text = await readResponseTextCapped(res);
+    const res = await send(bodyText);
+    let text = res.text;
+    // 异步占位网关降级：识别 → 改发 stream:true → 主进程聚合。聚合失败保留原响应（callModel
+    // 对空 content 本就有一条重试 + 最终 AIError 的既有链路，不会静默返回半截结果）。
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch { /* 非 JSON，占位判定按 false */ }
+    if (res.ok && llmNet.chatCompletionLooksAsyncPlaceholder(parsed)) {
+      const streamBody = typeof payload === 'string'
+        ? JSON.stringify({ ...JSON.parse(payload), stream: true })
+        : JSON.stringify({ ...(payload || {}), stream: true });
+      const t0 = Date.now();
+      const sres = await send(streamBody);
+      const synth = sres.ok ? llmNet.aggregateSseToChatCompletion(sres.text) : null;
+      if (synth) {
+        dlog('info', 'llm-proxy async-placeholder fallback', { status: res.status, streamStatus: sres.status, ms: Date.now() - t0, chars: sres.text.length });
+        return { ok: true, status: 200, text: JSON.stringify(synth) };
+      }
+      dlog('warn', 'llm-proxy placeholder fallback failed', { status: sres.status, error: sres.error });
+    }
     return { ok: res.ok, status: res.status, text };
   } catch (e) {
     const msg = String((e && e.message) || e);
     const timedOut = /aborted?|timeout/i.test(msg);
+    const certFail = /self.signed|CERT|certificate|unable to verify|DEPTH_ZERO|ERR_TLS/i.test(msg);
     return {
       ok: false, status: 0, text: '',
       error: timedOut ? 'timeout' : msg,
-      // P1-11：区分「超时 / 请求头非法 / 网络」，供渲染层给用户可定位的提示
+      // P1-11：区分「超时 / 请求头非法 / 证书 / 网络」，供渲染层给用户可定位的提示。
+      // 证书类必须把「网关用自签名证书」说破 —— 原实现只回 'fetch failed'，用户无从定位（2026-12 实测）。
       hint: timedOut
         ? '请求超时：可增大模型请求超时上限或检查网络'
-        : /invalid/i.test(msg)
-          ? '请求头非法：请检查 API Key 是否包含多余空格或换行'
-          : '网络请求失败：请检查网络连通性或服务地址',
+        : certFail
+          ? '证书校验失败：该网关使用自签名/私有证书。请在「模型管理」编辑该模型，把网关证书（PEM）粘贴到「自签名 CA 证书」，保存后重试。'
+          : /invalid/i.test(msg)
+            ? '请求头非法：请检查 API Key 是否包含多余空格或换行'
+            : '网络请求失败：请检查网络连通性或服务地址',
     };
-  } finally {
-    clearTimeout(timer);
   }
 });
 
 // 网关模型能力探测（/v1/models，GET）—— 供设置页「大模型接入」动态判定上下文/思考等级/模态能力。
 // 与 llm-proxy 同护栏：允许本机地址（本地模型网关），公网强制 https；响应体受 32MB 上限保护。
 // 不校验 apiKey 形式：网关可能用占位令牌，Bearer 头统一带上，缺失则留空。
-safeHandle('jc:models-probe', async (_event, url, apiKey, timeoutMs = 10000) => {
+safeHandle('jc:models-probe', async (_event, url, apiKey, timeoutMs = 10000, caPem = '') => {
   try {
     const chk = outboundUrlCheck(url, { allowLoopback: true, requireHttpsOffLoopback: true });
     if (!chk.ok) return { ok: false, status: 0, text: '', error: chk.error };
     const key = String(apiKey || '').trim();
+    const pem = String(caPem || '').trim();
+    const headers = {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+      ...(key ? { Authorization: `Bearer ${key}` } : {}),
+      Accept: 'application/json',
+    };
+    let res;
+    if (pem) {
+      res = await llmNet.requestOutbound({ url: chk.url, method: 'GET', headers, timeoutMs: Math.max(1000, Number(timeoutMs) || 10000), caPem: pem });
+      return { ok: res.ok, status: res.status, text: res.text, ...(res.error ? { error: res.error } : {}) };
+    }
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), Math.max(1000, Number(timeoutMs) || 10000));
     try {
-      const res = await fetch(chk.url, {
-        method: 'GET',
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-          ...(key ? { Authorization: `Bearer ${key}` } : {}),
-          Accept: 'application/json',
-        },
-        signal: ctrl.signal,
-      });
-      const text = await readResponseTextCapped(res);
-      return { ok: res.ok, status: res.status, text };
+      const r = await fetch(chk.url, { method: 'GET', headers, signal: ctrl.signal });
+      const text = await readResponseTextCapped(r);
+      return { ok: r.ok, status: r.status, text };
     } finally {
       clearTimeout(timer);
     }
   } catch (e) {
     const msg = String((e && e.message) || e);
     const timedOut = /aborted?|timeout/i.test(msg);
+    const certFail = /self.signed|CERT|certificate|unable to verify|DEPTH_ZERO|ERR_TLS/i.test(msg);
     return {
       ok: false, status: 0, text: '',
       error: timedOut ? 'timeout' : msg,
-      hint: timedOut ? '模型列表请求超时：请检查网关是否在线' : '网络请求失败：请检查网关地址或连通性',
+      hint: timedOut
+        ? '模型列表请求超时：请检查网关是否在线'
+        : certFail
+          ? '证书校验失败：网关使用自签名/私有证书，请在模型配置里粘贴其 CA 证书（PEM）'
+          : '网络请求失败：请检查网关地址或连通性',
     };
   }
 });

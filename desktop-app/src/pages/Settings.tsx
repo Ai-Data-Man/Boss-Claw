@@ -599,7 +599,7 @@ export default function Settings({ isVisible = true }: { isVisible?: boolean }) 
     if (probeTimerRef.current) clearTimeout(probeTimerRef.current);
     probeTimerRef.current = setTimeout(() => {
       setProbing(true);
-      probeModelCapabilities(b, m, config.model.apiKey || '')
+      probeModelCapabilities(b, m, config.model.apiKey || '', config.model.caPem || undefined)
         .then((r) => setProbeResult(r))
         .catch(() => {})
         .finally(() => setProbing(false));
@@ -626,7 +626,7 @@ export default function Settings({ isVisible = true }: { isVisible?: boolean }) 
     if (!b.trim()) return;
     let cancelled = false;
     const timer = setTimeout(() => {
-      listGatewayModels(b, apiKeyRef.current)
+      listGatewayModels(b, apiKeyRef.current, config.model.caPem || undefined)
         .then((list) => {
           if (!cancelled) setGatewayModels(list);
         })

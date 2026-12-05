@@ -36,6 +36,8 @@ const SUITES = [
   'select-popup-align-regression.mjs',
   // issue #15：模型服务商预设与「切换服务商」必须逐字段一致（否则表现为「选不了其他模型」）
   'settings-provider-regression.mjs',
+  // 2026-12-05：自签名网关修复 —— SSE 聚合 / 占位判定 / caPem 四层接线 / 本地自签 TLS 实测
+  'llm-net-regression.mjs',
   // P1-4：HR 回复提醒 —— 会话聚合 / 两层开关 / 拒绝文案 / 点击回传接线
   'notify-reply-regression.mjs',
   // 外部 Agent 接管（2026-12）：路由矩阵 / 代数作废 / 停止信号 / 不可用处置与延迟重试 /

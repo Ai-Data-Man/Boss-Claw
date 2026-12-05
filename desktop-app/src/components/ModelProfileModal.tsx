@@ -337,6 +337,22 @@ export default function ModelProfileModal({ open, profileId, gatewayModels, onCl
             <span className="mp-hint">明文保存在本机 localStorage，请避免在共用设备上使用。</span>
           </div>
 
+          <div className="mp-row">
+            <span className="field-label">
+              自签名 CA 证书{' '}
+              <Tooltip title="网关用自签名/私有证书（实测报「证书校验失败 self-signed certificate」）时，把其证书 PEM 粘到这里；主进程以它为附加信任锚，仍严格校验，信任范围只限该网关。留空 = 系统默认校验。">
+                <InfoCircleOutlined className="mp-hint" style={{ cursor: 'help' }} />
+              </Tooltip>
+            </span>
+            <Input.TextArea
+              value={draft.caPem || ''}
+              rows={3}
+              onChange={(e) => patch({ caPem: e.target.value })}
+              placeholder={'可选。-----BEGIN CERTIFICATE----- 开头的 PEM 文本；普通官方端点留空即可。'}
+            />
+            <span className="mp-hint">测试连接与所有 AI 调用都会带上这份证书校验。</span>
+          </div>
+
           <div className="mp-grid2">
             <div className="mp-row">
               <span className="field-label">上下文窗口（输入侧上限）</span>

@@ -40,6 +40,8 @@ export interface ModelProfile {
   apiKey: string;
   model: string;
   temperature: number;
+  /** 自签名网关 CA 证书（PEM 文本，可选；语义与保护口径见 AppConfig.model.caPem） */
+  caPem?: string;
   /** 思考意图（实际是否发参数由 thinkingCapability.ts 按服务商+模型名判定） */
   thinking: { enabled: boolean; effort: string };
   /** 上下文窗口上限（tokens），决定单次请求能投喂多少上下文（唯一消费方 contextBudget.ts） */
@@ -260,6 +262,14 @@ export interface AppConfig {
     apiKey: string;
     model: string;
     temperature: number;
+    /**
+     * 自签名网关 CA 证书（PEM 文本，可选，2026-12-05）。
+     * 部分私有网关用自签名证书（实测 CN=issuer=IP），双击启动的安装版拿不到 NODE_EXTRA_CA_CERTS
+     * （ZCode 只注入自己的进程树），严格 TLS 校验直接失败且原因被吞成「网络请求失败」。
+     * 填入网关证书后主进程以它为附加信任锚（仍严格校验，信任范围只限该网关）；留空 = 系统默认校验。
+     * 与 apiKey 同级敏感配置：受 CONFIG_DENY 保护（model / modelProfiles 整体不可经 patchConfig 改写）。
+     */
+    caPem?: string;
     /**
      * 思考强度（可选增强）。`enabled` 是**用户意图**，不是最终状态：
      * 实际是否发思考参数由 `thinkingCapability.ts` 判定 —— 不支持的模型一律不发（见 llm.ts）。

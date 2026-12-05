@@ -147,10 +147,11 @@ const api = {
   fetchUrl: (url) => ipcRenderer.invoke('jc:fetch-url', url),
 
   // LLM 主进程代理（P05）：渲染层经此转发 OpenAI 兼容请求，规避渲染层 CORS，超时/错误到主进程统一处理
-  llmProxy: (url, payload, apiKey, timeoutMs) => ipcRenderer.invoke('jc:llm-proxy', url, payload, apiKey, timeoutMs),
+  // caPem（2026-12-05）：模型配置里的自签名网关 CA 证书（PEM 文本），非空时主进程以它为附加信任锚（仍严格校验）
+  llmProxy: (url, payload, apiKey, timeoutMs, caPem) => ipcRenderer.invoke('jc:llm-proxy', url, payload, apiKey, timeoutMs, caPem),
 
   // 网关模型能力探测（/v1/models）：设置页「大模型接入」动态判定上下文/思考等级/模态能力
-  modelsProbe: (url, apiKey, timeoutMs) => ipcRenderer.invoke('jc:models-probe', url, apiKey, timeoutMs),
+  modelsProbe: (url, apiKey, timeoutMs, caPem) => ipcRenderer.invoke('jc:models-probe', url, apiKey, timeoutMs, caPem),
 
   // ===== 模拟面试（会话文件存于 <userData>/mock-interview/，不进 localStorage）=====
   // 列表 / 读取 / 写入 / 删除 / 清空 / 导出 / 目录占用。写入带 seq，主进程拒绝更旧的迟到包。
