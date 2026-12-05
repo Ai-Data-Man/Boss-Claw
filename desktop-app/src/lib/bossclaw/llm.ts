@@ -369,11 +369,16 @@ interface HttpResponseLike {
   text: () => Promise<string>;
 }
 
-async function requestModel(url: string, payload: any, apiKey: string, timeoutMs: number): Promise<HttpResponseLike> {
+async function requestModel(url: string, payload: any, apiKey: string, timeoutMs: number, caPem?: string): Promise<HttpResponseLike> {
   try {
-    const r = await electronApi.llmProxy(url, payload, apiKey, timeoutMs);
+    const r = await electronApi.llmProxy(url, payload, apiKey, timeoutMs, caPem);
     if (!r.ok && r.error) {
       if (r.error === 'timeout') throw new AIError('AI_TIMEOUT', 'AI 请求超时');
+      // 自签名网关（2026-12-05）：主进程已把底层 cause code 拼进 error，这里翻成可操作提示 ——
+      // 用户只有配了 caPem 才能过校验，光说「网络请求失败」永远定位不到证书。
+      if (/self.signed|DEPTH_ZERO|ERR_TLS|certificate|unable to verify/i.test(r.error)) {
+        throw new AIError('AI_TLS', '证书校验失败：网关使用自签名/私有证书。请在「模型管理」编辑该模型，把网关证书（PEM）粘贴到「自签名 CA 证书」后保存重试。');
+      }
       throw new AIError('AI_NETWORK', `AI 网络请求失败：${r.error}`);
     }
     return {
@@ -406,7 +411,7 @@ async function repairJsonViaModel(
   originalPayload: any,
   apiKey: string,
   timeoutMs: number,
-  opts: { maxTokens?: number; systemPrompt?: string; modeEpoch?: number } = {}
+  opts: { maxTokens?: number; systemPrompt?: string; modeEpoch?: number; caPem?: string } = {}
 ): Promise<any | null> {
   const content = String(brokenContent || '').trim();
   if (content.length < 12 || !/[[{]/.test(content)) return null; // 太短/不像 JSON，不值得二次调用
@@ -438,7 +443,7 @@ async function repairJsonViaModel(
     if (opts.modeEpoch != null && opts.modeEpoch !== agentModeEpoch()) {
       throw new AIError('AI_CANCELLED_BY_MODE_SWITCH', 'AI 来源模式已切换，本次生成已作废。');
     }
-    const r = await requestModel(url, payload, apiKey, timeoutMs);
+    const r = await requestModel(url, payload, apiKey, timeoutMs, opts.caPem);
     const body = await r.text();
     if (!r.ok) return null;
     const parsed = JSON.parse(body);
@@ -492,6 +497,8 @@ export async function callModel(messages: ChatMessage[], config: AppConfig['mode
   // P1-11：apiKey 去空白——粘贴进设置时经常带首尾空格，「  sk-xxx  」会被当成有效 Key 发送
   // 并拿到含糊的鉴权报错；统一 trim 后再判定「未配置 → agent 代答」
   const apiKey = String(config?.apiKey || '').trim();
+  // 自签名网关 CA（2026-12-05）：非空时主进程以它为附加信任锚（仍严格校验），见 electron/llmNet.cjs
+  const caPem = String(config?.caPem || '').trim() || undefined;
   // 官方要求②兜底：JSON 模式 prompt 必须含 json 字样，并统一注入 JSON 输出契约（幂等）。
   // 已合规时原样透传，不改动 messages（保住服务端 prompt cache 前缀）。
   const effectiveMessages = jsonMode ? ensureJsonPromptContract(messages) : messages;
@@ -586,7 +593,7 @@ export async function callModel(messages: ChatMessage[], config: AppConfig['mode
       }
     }
 
-    let response = await requestModel(url, payload, apiKey, timeoutMs);
+    let response = await requestModel(url, payload, apiKey, timeoutMs, caPem);
     let bodyText = await response.text();
     // 4xx 的两条自适应重试（每次只改一处、总次数有界，避免反复改写把请求刷成死循环）：
     //   ① 参数口径不符 → 按服务端点名的字段改写（issue #28：max_tokens ⇄ max_completion_tokens、
@@ -603,7 +610,7 @@ export async function callModel(messages: ChatMessage[], config: AppConfig['mode
       if (!next) break;
       payload = next; // 记下「真正成功的那份请求体」，供 JSON 补齐调用沿用同一参数口径
       assertModeEpoch(options); // 模式切换作废（F50）：每一次 4xx 自适应重发之前比对
-      response = await requestModel(url, next, apiKey, timeoutMs);
+      response = await requestModel(url, next, apiKey, timeoutMs, caPem);
       bodyText = await response.text();
     }
     if (!response.ok) {
@@ -703,6 +710,7 @@ export async function callModel(messages: ChatMessage[], config: AppConfig['mode
     const viaModel = await repairJsonViaModel(url, content, payload, apiKey, timeoutMs, {
       maxTokens: truncatedFinal ? Math.min(baseMaxTokens * 2, MODEL_MAX_OUTPUT_TOKENS) : baseMaxTokens,
       modeEpoch: options.modeEpoch,
+      caPem,
       systemPrompt: effectiveMessages
         .filter((m) => m.role === 'system')
         .map((m) => m.content)

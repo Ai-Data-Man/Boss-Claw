@@ -159,8 +159,13 @@ function snapshotState(): Record<string, unknown> {
       // modelProfiles[].apiKey 明文随状态返回）
       config: {
         ...cfg,
-        model: { ...cfg.model, apiKey: maskKey(cfg.model?.apiKey) },
-        modelProfiles: (cfg.modelProfiles || []).map((p: { apiKey?: string }) => ({ ...p, apiKey: maskKey(p.apiKey) })),
+  model: { ...cfg.model, apiKey: maskKey(cfg.model?.apiKey), caPem: cfg.model?.caPem ? `<pem ${String(cfg.model.caPem).length} chars>` : undefined },
+  modelProfiles: (cfg.modelProfiles || []).map((p: { apiKey?: string; caPem?: string }) => ({
+    ...p,
+    apiKey: maskKey(p.apiKey),
+    // caPem 是公开证书但体积大（单张 ~1.2KB）：快照只报长度，防 /state 被多张证书撑大
+    caPem: p.caPem ? `<pem ${String(p.caPem).length} chars>` : undefined,
+  })),
       },
       safetyLimits: SAFETY_LIMITS,
     },

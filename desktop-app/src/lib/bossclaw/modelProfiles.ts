@@ -31,6 +31,7 @@ export function modelFromProfile(p: ModelProfile): AppConfig['model'] {
     apiKey: p.apiKey,
     model: p.model,
     temperature: p.temperature,
+    caPem: String(p.caPem || '').trim() || undefined,
     thinking: { enabled: p.thinking?.enabled === true, effort: String(p.thinking?.effort || 'high') },
     contextWindow: p.contextWindow,
     contextUsage: p.contextUsage,
@@ -47,6 +48,7 @@ export function profileFieldsFromModel(m: AppConfig['model']): Partial<ModelProf
     apiKey: m.apiKey,
     model: m.model,
     temperature: m.temperature,
+    caPem: String(m.caPem || '').trim() || undefined,
     thinking: { enabled: m.thinking?.enabled === true, effort: String(m.thinking?.effort || 'high') },
     contextWindow: m.contextWindow,
     contextUsage: m.contextUsage,
@@ -79,6 +81,7 @@ export function normalizeModelProfile(p: Partial<ModelProfile>): ModelProfile {
     apiKey: String(p.apiKey ?? ''),
     model,
     temperature: Number.isFinite(Number(p.temperature)) ? Number(p.temperature) : 0.1,
+    caPem: String(p.caPem || '').trim() || undefined,
     thinking: {
       enabled: p.thinking?.enabled === true,
       effort: String(p.thinking?.effort || 'high'),

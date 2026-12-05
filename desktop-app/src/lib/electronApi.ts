@@ -220,17 +220,19 @@ export const electronApi = {
   },
 
   // P05：LLM 主进程代理（主进程 Node fetch 转发，规避渲染层 CORS）
+  // caPem（2026-12-05）：模型配置里的自签名网关 CA 证书（PEM 文本），非空时主进程以它为附加信任锚
   llmProxy: async (    url: string,
     payload: unknown,
     apiKey: string,
-    timeoutMs?: number
+    timeoutMs?: number,
+    caPem?: string
   ): Promise<{ ok: boolean; status: number; text: string; error?: string }> => {
     try {
       const fn = (api() as Record<string, unknown>).llmProxy as
-        | ((u: string, p: unknown, k: string, t?: number) => Promise<unknown>)
+        | ((u: string, p: unknown, k: string, t?: number, c?: string) => Promise<unknown>)
         | undefined;
       if (!fn) return { ok: false, status: 0, text: '', error: 'llmProxy 不可用' };
-      const r = (await fn(url, payload, apiKey, timeoutMs)) as { ok?: boolean; status?: number; text?: string; error?: string };
+      const r = (await fn(url, payload, apiKey, timeoutMs, caPem)) as { ok?: boolean; status?: number; text?: string; error?: string };
       return {
         ok: Boolean(r?.ok),
         status: Number(r?.status || 0),
@@ -257,14 +259,15 @@ export const electronApi = {
   modelsProbe: async (
     url: string,
     apiKey: string,
-    timeoutMs?: number
+    timeoutMs?: number,
+    caPem?: string
   ): Promise<{ ok: boolean; status: number; text: string; error?: string }> => {
     try {
       const fn = (api() as Record<string, unknown>).modelsProbe as
-        | ((u: string, k: string, t?: number) => Promise<unknown>)
+        | ((u: string, k: string, t?: number, c?: string) => Promise<unknown>)
         | undefined;
       if (!fn) return { ok: false, status: 0, text: '', error: 'modelsProbe 不可用' };
-      const r = (await fn(url, apiKey, timeoutMs)) as { ok?: boolean; status?: number; text?: string; error?: string };
+      const r = (await fn(url, apiKey, timeoutMs, caPem)) as { ok?: boolean; status?: number; text?: string; error?: string };
       return {
         ok: Boolean(r?.ok),
         status: Number(r?.status || 0),

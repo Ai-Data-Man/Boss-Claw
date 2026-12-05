@@ -142,7 +142,7 @@ const modelsByBaseUrl = new Map<string, string[]>();
  * 优先复用能力缓存（任一模型键命中都带全量列表），其次内存列表缓存，最后才发请求。
  * 失败/未解析返回空数组（调用方保持既有候选即可，不打断输入）。
  */
-export async function listGatewayModels(baseUrl: string, apiKey: string): Promise<string[]> {
+export async function listGatewayModels(baseUrl: string, apiKey: string, caPem?: string): Promise<string[]> {
   const b = String(baseUrl || '').trim();
   if (!b) return [];
   const prefix = `${b.toLowerCase()}|`;
@@ -154,7 +154,7 @@ export async function listGatewayModels(baseUrl: string, apiKey: string): Promis
 
   try {
     const url = `${b.replace(/\/+$/, '')}/models`;
-    const r = await electronApi.modelsProbe(url, apiKey, MODELS_PROBE_TIMEOUT_MS);
+    const r = await electronApi.modelsProbe(url, apiKey, MODELS_PROBE_TIMEOUT_MS, caPem);
     if (!r.ok || r.status !== 200) return [];
     const parsed = parseModelCapabilitiesResponse(r.text);
     const list = parsed ? [...parsed.byId.keys()] : [];
@@ -170,6 +170,7 @@ export async function probeModelCapabilities(
   baseUrl: string,
   modelName: string,
   apiKey: string,
+  caPem?: string,
 ): Promise<CapabilityProbeResult> {
   const key = cacheKey(baseUrl, modelName);
   const hit = cache.get(key);
@@ -191,7 +192,7 @@ export async function probeModelCapabilities(
 
   const task = (async (): Promise<CapCacheEntry> => {
     const url = `${String(baseUrl || '').trim().replace(/\/+$/, '')}/models`;
-    const r = await electronApi.modelsProbe(url, apiKey, MODELS_PROBE_TIMEOUT_MS);
+    const r = await electronApi.modelsProbe(url, apiKey, MODELS_PROBE_TIMEOUT_MS, caPem);
 
     let capability: ModelCapability | null = null;
     let count = 0;
