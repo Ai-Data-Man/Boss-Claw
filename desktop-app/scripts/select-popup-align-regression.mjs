@@ -68,6 +68,29 @@ const docWith = (popups) => ({ querySelectorAll: () => popups });
   ok('未对齐但已脱离文档 → 不命中（补发 resize 不会让它对齐）', !G.hasStuckSelectPopup(docWith([popup('-1000vw', '-1000vh', false)])));
 }
 
+// ===== B2. offscreen 判定的 rect 形态（2026-12-06：viewport 参数 + 0×0 面积门槛）=====
+// isPopupOffscreen 带 viewport 参数（离线回归无 window；与 isPopupUnpositioned 同风格）。
+// 面积门槛：无面积的弹层（隐藏占位）即使 style 带默认值也不算未对齐，且必须先于 style 判定。
+const rectPopup = (style, rect, connected = true) => ({ style, isConnected: connected, getBoundingClientRect: () => rect });
+const VP = { width: 1440, height: 900 };
+{
+  // 负远端：渲染 rect 完全在视口左侧外 → 命中
+  const offLeft = rectPopup({ left: '-14260px', top: '91px' }, { left: -14260, top: 91, right: -13864, bottom: 199, width: 396, height: 108 });
+  ok('弹层在视口左侧外 → 命中', G.isPopupOffscreen(offLeft, VP));
+  ok('视口外弹层 → rescue 执行', G.rescueStuckSelectPopups(docWith([offLeft]), () => {}, undefined, VP) === true);
+  // 正远端：style.left 是正数（不命中 unpositioned 的负远端判定），只能靠 rect 判定
+  const offRight = rectPopup({ left: '15290px', top: '91px' }, { left: 15290, top: 91, right: 15686, bottom: 199, width: 396, height: 108 });
+  ok('弹层在视口右侧外（style.left 为正）→ 命中', G.isPopupOffscreen(offRight, VP));
+  // 已对齐 → 不命中
+  const onscreen = rectPopup({ left: '684px', top: '207px' }, { left: 684, top: 207, right: 856, bottom: 311, width: 172, height: 104 });
+  ok('弹层已对齐 → 不命中', !G.isPopupOffscreen(onscreen, VP));
+  // 无面积（隐藏占位，style 带默认值）→ 不命中（不误判）
+  const zeroRect = rectPopup({ left: '-1000vw', top: '-1000vh' }, { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 });
+  ok('0×0 弹层（隐藏占位）→ 不命中', !G.isPopupOffscreen(zeroRect, VP));
+  // 无 rect 的旧形态 mock（纯 style 判定，既有 B 组覆盖）不受影响
+  ok('无 getBoundingClientRect 的 style 形态仍走 unpositioned 判定', G.isPopupOffscreen(popup('-1000vw', '-1000vh'), VP));
+}
+
 // ===== C. 补发动作：仅在命中时调用一次，健康路径必须零副作用 =====
 {
   let dispatched = 0;
@@ -82,8 +105,15 @@ const docWith = (popups) => ({ querySelectorAll: () => popups });
 {
   const main = readFileSync(join(root, 'src', 'main.tsx'), 'utf8');
   ok('main.tsx 安装了对齐兜底', /installAntdPopupAlignGuard\(\)/.test(main));
-  ok('选择器排除了 -hidden 关闭态弹层', /:not\(\.ant-select-dropdown-hidden\)/.test(G.VISIBLE_SELECT_POPUP_SELECTOR || ''));
-  ok('选择器限定 Select 弹层', /\.ant-select-dropdown/.test(G.VISIBLE_SELECT_POPUP_SELECTOR || ''));
+  ok('Select 弹层排除了 -hidden 关闭态', /:not\(\.ant-select-dropdown-hidden\)/.test(G.VISIBLE_SELECT_POPUP_SELECTOR || ''));
+  ok('选择器含 Select 弹层', /\.ant-select-dropdown/.test(G.VISIBLE_POPUP_SELECTOR || ''));
+  // 2026-12-06 反向守卫（修复 spec v2 A9）：守卫**不得**覆盖 Popover/Popconfirm/Tooltip ——
+  // resize 对 click 弹层是关闭、直写 style 会污染复用的弹层 DOM，实测有害，已撤回扩展。
+  ok('选择器不含 Popover（撤回有害扩展）', !/ant-popover/.test(G.VISIBLE_POPUP_SELECTOR || ''));
+  ok('选择器不含 Tooltip（撤回有害扩展）', !/ant-tooltip/.test(G.VISIBLE_POPUP_SELECTOR || ''));
+  const guard = readFileSync(join(root, 'src', 'lib', 'antdPopupAlignGuard.ts'), 'utf8');
+  ok('落位锚点回到仅 Select（无 aria 反查）', !/aria-controls|aria-describedby/.test(guard));
+  ok('VISIBLE_POPUP_SELECTOR 与 Select 选择器同源', G.VISIBLE_POPUP_SELECTOR === G.VISIBLE_SELECT_POPUP_SELECTOR);
 }
 
 cleanup();

@@ -296,9 +296,28 @@ export default function Tasks() {
       message.warning('该任务正在执行中，请先在工作台停止采集后再删除');
       return;
     }
-    removeTaskRun(t.id);
-    addLog('warn', `已删除任务：${taskLabelOf(t)}`);
-    message.success('已删除任务');
+    // 用 Modal.confirm 而非 Popconfirm（2026-12-06）：Popconfirm 走 rc-trigger 的弹层定位，
+    // 系统开启「减少动画」时其 ready 标志会卡在 false，确认框停在屏幕外（left:-1000vw）——
+    // 用户点删除毫无反馈。外部事后修补位置不可行（rc-trigger 每帧以默认值重写），故改为居中
+    // 模态确认；与「删除定时任务」（ScheduleTasks.onDelete）同构。
+    Modal.confirm({
+      title: `删除任务「${taskLabelOf(t)}」？`,
+      content: '仅移除这条任务记录，不影响已采集的岗位与投递进度。',
+      okText: '确认删除',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      onOk: () => {
+        // 二次确认期间任务可能已开始执行：真正删除前再核一次状态
+        const cur = useDataStore.getState().taskRuns.find((r) => r.id === t.id);
+        if (cur && cur.status === 'running') {
+          message.warning('该任务正在执行中，请先在工作台停止采集后再删除');
+          return;
+        }
+        removeTaskRun(t.id);
+        addLog('warn', `已删除任务：${taskLabelOf(t)}`);
+        message.success('已删除任务');
+      },
+    });
   };
 
   // 已停止 / 已跳过：进度区下方 stageLabel 已说明「已停止（未完成）」等原因，
@@ -389,16 +408,16 @@ export default function Tasks() {
                     >
                       {everStarted(t) ? '继续' : '开始'}
                     </Button>
-                    <Popconfirm
-                      title={`删除任务「${taskLabelOf(t)}」？`}
-                      description="仅移除这条任务记录，不影响已采集的岗位与投递进度。"
-                      okText="确认删除"
-                      cancelText="取消"
-                      okButtonProps={{ danger: true }}
-                      onConfirm={() => onDeleteTask(t)}
+                    {/* 确认走 onDeleteTask 内的 Modal.confirm（不用 Popconfirm，原因见该函数注释） */}
+                    <Button
+                      size="small"
+                      danger
+                      icon={<DeleteOutlined />}
+                      className="btn-uniform"
+                      onClick={() => onDeleteTask(t)}
                     >
-                      <Button size="small" danger icon={<DeleteOutlined />} className="btn-uniform">删除</Button>
-                    </Popconfirm>
+                      删除
+                    </Button>
                   </div>
                 </div>
               );
