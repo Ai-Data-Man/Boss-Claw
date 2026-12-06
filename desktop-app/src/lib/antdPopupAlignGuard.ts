@@ -26,6 +26,19 @@ const UNPOSITIONED_TOP = '-1000vh';
 export const VISIBLE_SELECT_POPUP_SELECTOR = '.ant-select-dropdown:not(.ant-select-dropdown-hidden)';
 
 /**
+ * 守卫覆盖范围 = 仅 Select 弹层（**刻意不含** Popover / Popconfirm / Tooltip）。
+ *
+ * 2026-12-06 曾把守卫扩展到全部 rc-trigger 弹层，实测对非 Select 弹层**有害**，已撤回：
+ *   · resize 对 Select 是重对齐，对 click 触发的 Popconfirm 却是**关闭**（rc-trigger
+ *     `useWatch` 的 `notifyScroll → onScroll → triggerOpen(false)`）；
+ *   · 直接写弹层 style 会留在被复用的弹层 DOM 上，下次打开带着陈旧定位 → 不再出现；
+ *   · 根本前提不成立：rc-trigger 在 `ready=false` 时每帧都用 `left:-1000vw` 默认值重写
+ *     定位，外部「事后修补」不稳定。「任务进度」删除确认因此改为 Modal.confirm（不走
+ *     rc-trigger 弹层定位），见 Tasks.tsx onDeleteTask。
+ */
+export const VISIBLE_POPUP_SELECTOR = VISIBLE_SELECT_POPUP_SELECTOR;
+
+/**
  * 复查时机（毫秒，自弹层容器插入起算）：
  *   · 120ms —— 正常对齐发生在挂载后的 layout effect/微任务里，此时仍未对齐基本可判定丢失；
  *   · 450ms —— 进场动效期间 rc-trigger 的 triggerAlign 会被 inMotion 拦住，等动效结束再补一次；
@@ -83,20 +96,28 @@ export function isPopupUnpositioned(
 }
 
 /** 弹层是否已完全离开视口（含未对齐默认位置与 rc-trigger 偏移叠加后的正/负远端） */
-export function isPopupOffscreen(popup: PopupLike): boolean {
-  if (isPopupUnpositioned(popup)) return true;
-  if (typeof popup.getBoundingClientRect !== 'function') return false;
-  if (typeof window === 'undefined') return false;
-  const rect = popup.getBoundingClientRect();
-  const width = window.innerWidth;
-  const height = window.innerHeight;
-  if (!(width > 0 && height > 0)) return false;
+export function isPopupOffscreen(
+  popup: PopupLike,
+  viewport?: { width: number; height: number },
+): boolean {
+  const width = viewport?.width ?? (typeof window !== 'undefined' ? window.innerWidth : 0);
+  const height = viewport?.height ?? (typeof window !== 'undefined' ? window.innerHeight : 0);
+  const rectFn = popup.getBoundingClientRect;
+  // 无面积（0×0）的弹层是「未打开/隐藏占位」，不算未对齐。
+  // 先于 isPopupUnpositioned 判定：隐藏占位的 style 也可能带 -1000vw 默认值。
+  if (typeof rectFn === 'function' && width > 0 && height > 0) {
+    const probe = rectFn.call(popup);
+    if (probe.width <= 0 || probe.height <= 0) return false;
+  }
+  if (isPopupUnpositioned(popup, viewport)) return true;
+  if (typeof rectFn !== 'function' || !(width > 0 && height > 0)) return false;
+  const rect = rectFn.call(popup);
   return rect.right <= 0 || rect.left >= width || rect.bottom <= 0 || rect.top >= height;
 }
 
-/** 当前是否存在「可见但未对齐」的 Select 弹层（true = 首帧对齐丢失，需要补救） */
+/** 当前是否存在「可见但未对齐」的弹层（true = 首帧对齐丢失，需要补救） */
 export function hasStuckSelectPopup(doc: PopupDocLike): boolean {
-  const popups = doc.querySelectorAll(VISIBLE_SELECT_POPUP_SELECTOR);
+  const popups = doc.querySelectorAll(VISIBLE_POPUP_SELECTOR);
   for (let i = 0; i < popups.length; i += 1) {
     const popup = popups[i];
     // isConnected === false（已从文档移除）时跳过：rc-trigger 此时不会再对齐，补救也无意义
@@ -118,13 +139,14 @@ export function rescueStuckSelectPopups(
   doc: PopupDocLike,
   dispatchResize: () => void,
   position?: (popup: PopupLike) => boolean,
+  viewport?: { width: number; height: number },
 ): boolean {
-  const popups = doc.querySelectorAll(VISIBLE_SELECT_POPUP_SELECTOR);
+  const popups = doc.querySelectorAll(VISIBLE_POPUP_SELECTOR);
   let rescued = false;
   let positioned = false;
   for (let i = 0; i < popups.length; i += 1) {
     const popup = popups[i];
-    if (popup.isConnected === false || !isPopupOffscreen(popup)) continue;
+    if (popup.isConnected === false || !isPopupOffscreen(popup, viewport)) continue;
     rescued = true;
     if (position && position(popup)) positioned = true;
   }
@@ -152,7 +174,8 @@ export function installAntdPopupAlignGuard(): () => void {
     timers.clear();
   };
 
-  /** 直接把弹层放到当前打开的 Select 下方/上方；成功返回 true。 */
+  /** 直接把弹层放到当前打开的 Select 下方/上方；成功返回 true。
+   *  只服务 Select 弹层（守卫范围见 VISIBLE_POPUP_SELECTOR 注释）。 */
   const positionNearTrigger = (popup: PopupLike): boolean => {
     const trigger = document.querySelector('.ant-select-open');
     if (!trigger) return false;
@@ -208,7 +231,7 @@ export function installAntdPopupAlignGuard(): () => void {
       for (const node of Array.from(record.addedNodes)) {
         if (!(node instanceof HTMLElement)) continue;
         // portal 容器本身不带弹层类名，弹层在它的子树里
-        if (node.matches(VISIBLE_SELECT_POPUP_SELECTOR) || node.querySelector(VISIBLE_SELECT_POPUP_SELECTOR)) {
+        if (node.matches(VISIBLE_POPUP_SELECTOR) || node.querySelector(VISIBLE_POPUP_SELECTOR)) {
           scheduleChecks();
           return;
         }
