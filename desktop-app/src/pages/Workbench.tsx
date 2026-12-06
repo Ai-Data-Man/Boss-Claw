@@ -1452,12 +1452,15 @@ export default function Workbench() {
       return 'skip';
     }
 
-    // BOSS 城市码校验（非 BOSS 平台的城市码由 platformUrls.ts 各自解析并直接进 URL，此处不适用）
+    // BOSS 城市码校验（非 BOSS 平台的城市码由 platformUrls.ts 各自解析并直接进 URL，此处不适用）。
+    // 2026-12-06：告警升级为可见提示（原来只进日志，用户无感——襄阳解析失败静默按武汉采集数日才被发现）。
     if (platform === 'boss') {
       const unresolvedCities = [...new Set(queue.map((q) => q.location).filter(Boolean))] as string[];
       const badCities = unresolvedCities.filter((loc) => !resolveCityCode(loc));
       if (badCities.length) {
-        addLog('warn', `以下目标城市无法识别，将按 BOSS 当前定位城市搜索（请在「设置-求职条件」核对城市名）：${badCities.join('、')}`);
+        const tip = `以下目标城市无法识别，将按 BOSS 当前定位城市搜索（请在「设置-求职条件」核对城市名）：${badCities.join('、')}`;
+        addLog('warn', tip);
+        message.warning(tip);
       }
     }
 

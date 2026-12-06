@@ -48,6 +48,9 @@ export const CITY_CODES: Record<string, string> = {
   昆明: '101290100',
   南宁: '101300100',
   海口: '101310100',
+  // 襄阳（2026-12-06 实测）：101200400 是孝感、101200200 才是襄阳——BOSS 城市码无稳定
+  // 推算规则，必须逐城实测（登录 webview 打开 jobs?city=… 读页面标题）。
+  襄阳: '101200200',
 };
 
 // 职位类型：BOSS 的 jobType 编码
@@ -109,9 +112,11 @@ function isNoFilter(value: string | undefined | null): boolean {
   return !v || v === '不限' || v === '全部' || v === '不限制';
 }
 
-// ===== 运行时城市编码解析（合并硬编码表 + BOSS 官方城市表）=====
-// 硬编码 CITY_CODES 仅覆盖主要城市，用户设置的小城市会解析失败、导致搜索 URL 丢失 city 参数、
-// 被 BOSS 回退到当前定位城市。这里在运行时拉取 BOSS 官方 citysites.json 补全全量城市编码。
+// ===== 运行时城市编码解析（合并硬编码表 + BOSS 官方热门城市表）=====
+// 硬编码 CITY_CODES 覆盖主要城市 + 已实测的小城市；用户设置其余小城市时仍会解析失败、
+// 导致搜索 URL 丢失 city 参数、被 BOSS 回退到当前定位城市（采集启动时会有可见警告提示）。
+// 这里在运行时拉取 BOSS 官方 citysites.json 补热门城市编码——注意该接口**登录态与匿名
+// 都只返回 26 个热门城市**（2026-12-06 实测），并非全量表；全量表无公开程序化来源。
 const CITY_CACHE_KEY = 'bossclaw-city-codes';
 let extraCityCodes: Record<string, string> = {};
 let cityCodesPromise: Promise<void> | null = null;
@@ -120,16 +125,19 @@ function getResolvedCityMap(): Record<string, string> {
   return { ...CITY_CODES, ...extraCityCodes };
 }
 
-// 递归遍历城市树，收集所有 {name, code} / {cityName, cityCode} 对（兼容不同字段命名）
+// 递归遍历城市树，收集所有 {name, code} / {cityName, cityCode} 对（兼容不同字段命名）。
+// code 统一 String 化再校验：citysites.json 实测返回的 code 是**数字**（如 100010000），
+// 旧实现只收字符串导致整张表被丢弃、热门城市补全从未生效（2026-12-06 实测修复）。
 function walkCityTree(node: any, out: Record<string, string>): void {
   if (!node || typeof node !== 'object') return;
   if (Array.isArray(node)) {
     node.forEach((n) => walkCityTree(n, out));
     return;
   }
-  const code = node.code ?? node.cityCode ?? node.citycode;
+  const rawCode = node.code ?? node.cityCode ?? node.citycode;
   const name = node.name ?? node.cityName ?? node.cityname;
-  if (typeof code === 'string' && typeof name === 'string' && /^\d{9}$/.test(code)) {
+  const code = rawCode === undefined || rawCode === null ? '' : String(rawCode);
+  if (code && typeof name === 'string' && /^\d{9}$/.test(code)) {
     const cityName = String(name).replace(/市$/, '');
     out[cityName] = code;
     out[String(name)] = code;

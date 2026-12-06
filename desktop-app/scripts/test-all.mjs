@@ -37,6 +37,9 @@ const SUITES = [
   // 2026-12-06：任务进度「删除任务」确认交互（Modal.confirm）—— 在「减少动画」开/关两种环境下
   // 连续 3 次打开/取消均可见、完整在视口内、可点；并守卫确认交互不再依赖 rc-trigger 弹层定位
   'delete-confirm-regression.mjs',
+  // 2026-12-06：BOSS 城市码解析 —— 襄阳实测码值 / URL 含 city / citysites.json 数字码兼容 /
+  // 未识别城市可见警告（原缺陷：襄阳静默解析失败 → 按账号定位城市采集）
+  'city-code-regression.mjs',
   // issue #15：模型服务商预设与「切换服务商」必须逐字段一致（否则表现为「选不了其他模型」）
   'settings-provider-regression.mjs',
   // 2026-12-05：自签名网关修复 —— SSE 聚合 / 占位判定 / caPem 四层接线 / 本地自签 TLS 实测
