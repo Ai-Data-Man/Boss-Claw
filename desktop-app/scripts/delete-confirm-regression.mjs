@@ -1,15 +1,17 @@
-// tasks-delete-confirm-regression.mjs —— 任务进度页「删除任务」确认交互回归（修复 spec v2）
+// delete-confirm-regression.mjs —— 删除确认交互回归（任务进度页 + 投递方向页）
 //
 // 为什么需要它（2026-12-06 的教训）：
-//   「删除任务」原用 Popconfirm。系统开启「减少动画」时 rc-trigger 的 ready 标志卡在 false，
-//   确认框被渲染到屏幕外（left:-1000vw）——用户点删除毫无反馈。第一版修复（给弹层做事后
-//   定位修补）只断言了「x>0」，漏掉了「右侧溢出视口」「确认按钮点不到」「弹过一次后不再出现」
-//   三个缺陷，直接漏到用户。本脚本把这三条做成硬断言，防止同类修复再次带病合入。
+//   「删除任务」与「删除投递方向」原用 Popconfirm。系统开启「减少动画」时 rc-trigger 的
+//   ready 标志卡在 false，确认框被渲染到屏幕外（left:-1000vw）——用户点删除毫无反馈。
+//   第一版修复（给弹层做事后定位修补）只断言了「x>0」，漏掉了「右侧溢出视口」「确认按钮
+//   点不到」「弹过一次后不再出现」三个缺陷，直接漏到用户。本脚本把这三条做成硬断言，
+//   防止同类修复再次带病合入。投递方向页是同一根因的第二处（2026-12-06 用户命中），
+//   同一夹具一并覆盖（B 组用例），不再为每页单开脚本。
 //
-// 做法：真实 Electron + 真实 antd + 真实 Tasks 组件 + 固定测试数据（不依赖用户数据），
+// 做法：真实 Electron + 真实 antd + 真实 Tasks / Directions 组件 + 固定测试数据（不依赖用户数据），
 //       在「减少动画」开 / 关两种环境下各跑一遍（缺陷由该系统偏好触发，必须两种都覆盖）。
 //
-// 用法：node scripts/tasks-delete-confirm-regression.mjs   （EXIT 0 = 全通过，1 = 有失败）
+// 用法：node scripts/delete-confirm-regression.mjs   （EXIT 0 = 全通过，1 = 有失败）
 import { build } from 'esbuild';
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -46,6 +48,7 @@ import { useSettingsStore } from './src/store/useSettingsStore';
 import { DEFAULT_CONFIG } from './src/lib/bossclaw/defaults';
 import { installAntdPopupAlignGuard } from './src/lib/antdPopupAlignGuard';
 import Tasks from './src/pages/Tasks';
+import Directions from './src/pages/Directions';
 
 // 与应用启动一致：全局安装弹层对齐守卫（守卫只管 Select；本用例验证它不干扰删除确认）
 installAntdPopupAlignGuard();
@@ -58,16 +61,30 @@ const mkRun = (id: string, status: string, label: string): any => ({
   attempts: 0, status, stage: 'queued', progress: 0, stageLabel: label, processed: 0, discovered: 0,
   analyzed: 0, failed: 0, error: '', createdAt: now, updatedAt: now,
 });
-useDataStore.setState({ taskRuns: [
-  mkRun('cr_boss_已停止任务_武汉_不限', 'skipped', '已停止（未完成）'),
-  mkRun('cr_boss_执行中任务_武汉_不限', 'running', '采集中'),
-] });
+// Directions 夹具数据：一个画像 + 一个已确认方向计划（只走删除交互，不触发生成/AI）
+const fixtureProfile: any = {
+  facts: { skills: [] }, primaryDirections: [], secondaryDirections: [], searchKeywords: [],
+  hardConstraints: { locations: [] }, excludeDirections: [], summary: '',
+};
+const fixtureItem: any = {
+  id: 'direction_fixture_1', source: 'profile', custom: false, sourceName: '夹具方向',
+  name: '夹具方向', enabled: true, priority: 1, score: 80, reason: '夹具方向说明。',
+  matchedSkills: [], gaps: [], keywords: ['夹具方向'], updatedAt: now,
+};
+useDataStore.setState({
+  taskRuns: [
+    mkRun('cr_boss_已停止任务_武汉_不限', 'skipped', '已停止（未完成）'),
+    mkRun('cr_boss_执行中任务_武汉_不限', 'running', '采集中'),
+  ],
+  profile: fixtureProfile,
+  directionPlan: { version: 1, items: [fixtureItem], confirmed: true, updatedAt: now, appliedAt: 0, profileSignature: '' },
+});
 
 const host = document.createElement('div');
 document.body.appendChild(host);
 createRoot(host).render(
   <ConfigProvider locale={zhCN} theme={getTheme('light')}>
-    <AntApp><Tasks /></AntApp>
+    <AntApp><Tasks /><Directions /></AntApp>
   </ConfigProvider>
 );
 
@@ -114,6 +131,7 @@ const waitModalOpen = async () => { let m = null; for (let i = 0; i < 60 && !m; 
 const waitModalClosed = async () => { for (let i = 0; i < 80 && visibleModal(); i += 1) await sleep(50); return !visibleModal(); };
 
 const results: any[] = [];
+const dirResults: any[] = [];
 window.__run = async function () {
   // ===== A1–A5：连续 3 次打开/取消，每次都必须可见、完整在视口内、确认按钮可点 =====
   for (let round = 1; round <= 3; round += 1) {
@@ -159,7 +177,43 @@ window.__run = async function () {
   if (visibleModal()) throw new Error('执行中任务不应弹出确认窗');
   if (!useDataStore.getState().taskRuns.some((r: any) => r.id.includes('执行中任务'))) throw new Error('执行中任务不应被删除');
 
-  return { results, reducedMotion: matchMedia('(prefers-reduced-motion: reduce)').matches };
+  // ===== B1–B5（投递方向页）：连续 3 次打开/取消，同 A1–A5 三条硬断言 =====
+  // 与任务页共用 visibleModal / waitModalOpen 等工具；删除断言换 directionPlan 口径。
+  const dirDeleteBtn = () => document.querySelector<HTMLElement>('button[aria-label="删除方向"]');
+  const dirItemExists = () => (useDataStore.getState().directionPlan?.items || []).some((i: any) => i.id === 'direction_fixture_1');
+  for (let round = 1; round <= 3; round += 1) {
+    if (visibleModal()) throw new Error('方向第' + round + '次打开前：已有可见弹窗残留（上一轮未关闭）');
+    const del = dirDeleteBtn();
+    if (!del) throw new Error('找不到方向卡片的删除按钮');
+    humanClick(del);
+    let modal: Element | null = await waitModalOpen();
+    if (!modal) throw new Error('方向第' + round + '次：点删除后未出现确认弹窗');
+    await sleep(450);
+    modal = visibleModal() || modal;
+    const mRect = rectOf(modal);
+    const okBtn = btnByText(modal, /删除/);
+    const cancelBtn = btnByText(modal, /取消/);
+    const rec: any = { round, modalFullyIn: fullyIn(mRect), okBtnClickable: centerClickable(okBtn), rect: mRect, title: (modal.querySelector('.ant-modal-confirm-title') || modal).textContent?.trim().slice(0, 40) };
+    dirResults.push(rec);
+    if (!rec.modalFullyIn) throw new Error('方向第' + round + '次：确认弹窗未完整落在视口内 ' + JSON.stringify(mRect));
+    if (!rec.okBtnClickable) throw new Error('方向第' + round + '次：「删除」按钮不可点');
+    if (!cancelBtn) throw new Error('方向第' + round + '次：找不到「取消」按钮');
+    humanClick(cancelBtn);
+    if (!(await waitModalClosed())) throw new Error('方向第' + round + '次：取消后弹窗未关闭');
+    if (!dirDeleteBtn()) throw new Error('方向第' + round + '次：取消后方向卡片不应消失');
+    await sleep(250);
+  }
+
+  // ===== B4：确认删除方向 → 卡片消失（directionPlan.items 减一）=====
+  humanClick(dirDeleteBtn()!);
+  let dirModal: Element | null = await waitModalOpen();
+  if (!dirModal) throw new Error('方向确认前：弹窗未出现');
+  await sleep(450);
+  humanClick(btnByText(dirModal, /删除/)!);
+  await waitModalClosed();
+  if (dirItemExists()) throw new Error('确认删除后方向仍在');
+
+  return { results, dirResults, reducedMotion: matchMedia('(prefers-reduced-motion: reduce)').matches };
 };
 `,
       loader: 'tsx', resolveDir: root,
@@ -220,6 +274,11 @@ app.whenReady().then(async () => {
       JSON.stringify(run.results.map((r) => r.rect)));
     ok(`[${tag}] 3 轮「确认删除」均可点`, run.results.every((r) => r.okBtnClickable));
     ok(`[${tag}] 确认弹窗标题正确`, run.results.every((r) => /删除任务/.test(r.title)));
+    // B 组（投递方向页）
+    ok(`[${tag}] B1–B5 方向删除 3 轮打开/取消：可见、完整在视口内、删除按钮可点`,
+      Array.isArray(run.dirResults) && run.dirResults.length === 3 && run.dirResults.every((r) => r.modalFullyIn && r.okBtnClickable),
+      JSON.stringify(run.dirResults));
+    ok(`[${tag}] B 组方向确认弹窗标题正确`, Array.isArray(run.dirResults) && run.dirResults.every((r) => /删除投递方向/.test(r.title)));
   };
 
   // ① 系统默认环境（跟随系统设置；因机而异，不强求 reducedMotion 取值）
@@ -241,6 +300,14 @@ app.whenReady().then(async () => {
   ok('A9 删除前二次核对 running 状态', /onOk:[\s\S]*?cur\.status === 'running'/.test(tasks));
   const guard = readFileSync(join(root, 'src', 'lib', 'antdPopupAlignGuard.ts'), 'utf8');
   ok('A9 守卫选择器不含 Popover/Tooltip', !/ant-popover|ant-tooltip/.test(guard.match(/VISIBLE_POPUP_SELECTOR = [^;]*;/)?.[0] || ''));
+  const directionsSrc = readFileSync(join(root, 'src', 'pages', 'Directions.tsx'), 'utf8');
+  // 剥离 // 行注释与 /* */ 块注释再查：说明「为什么不用 Popconfirm」的注释（含 JSX 内块注释）
+  // 本身会含该词，查的是代码不是文档
+  const directionsCode = directionsSrc
+    .replace(/^\s*\/\/.*$/gm, '')
+    .replace(/\/\*[\s\S]*?\*\//g, '');
+  ok('A9 方向删除确认不再使用 Popconfirm（连 import 一并移除）', !directionsCode.includes('Popconfirm'));
+  ok('A9 方向删除确认使用 Modal.confirm', /const onDelete[\s\S]*?Modal\.confirm\(/.test(directionsCode));
 
   // ===== A10：产物结构判据（对「构建产物」按调用形态判断，不依赖源码标识符）=====
   // 为什么需要：2026-12-06 的教训——用「含某句文案」判版本（新旧两版都有该文案）、用「不含 Popconfirm
@@ -284,6 +351,29 @@ app.whenReady().then(async () => {
   // 反向：旧样本不得被判成新版，新样本不得被判成旧版（区分能力的另一半）
   ok('A10 判据不把旧版误判为新版', forms.every(([, o]) => !judgeDeleteConfirm(o).modal));
   ok('A10 判据不把新版误判为旧版', forms.every(([, , n]) => !judgeDeleteConfirm(n).popconfirm));
+  // ===== A10（投递方向）：第二组产物结构判据 =====
+  // 旧形态 Popconfirm 的 title 是普通字符串（"删除投递方向"，description 里才是「确定要删除…」），
+  // 新形态 Modal.confirm 的 title 是模板串。区分点仍是调用结构：jsx(...,onConfirm:) vs
+  // .confirm({...onOk:)。注意 popconfirm 判据必须同时要求 onConfirm —— 新代码里 JSX 组件
+  // （如「新增自定义方向」的 Modal）同样编译成 jsx(x,{title:"…"})，只看 title 形态会误判。
+  // popconfirm 的调用方形态要兼容两种产物：未压缩 esbuild 是 `jsx)(import_antd.Popconfirm, {`
+  // （成员表达式），压缩后是 `jsx(O, {`（单字母）—— 变异检测发现只用 `jsx\(\w+` 会漏掉前者。
+  const judgeDirectionsDelete = (rawCode) => {
+    const code = decodeEscapes(rawCode);
+    const at = code.indexOf('删除投递方向');
+    if (at < 0) return { found: false, popconfirm: false, modal: false };
+    const around = code.slice(Math.max(0, at - 200), at + 700);
+    return {
+      found: true,
+      popconfirm: /jsx\)?\(\s*[\w$.]+,\s*\{\s*title:\s*["'`]/.test(around) && /onConfirm:/.test(around),
+      modal: /\.confirm\(\s*\{\s*title:\s*`/.test(around) && /onOk:/.test(around),
+    };
+  };
+  const dirJudged = judgeDirectionsDelete(bundleSrc);
+  ok('A10 产物结构判据能找到方向删除确认代码', dirJudged.found === true);
+  ok('A10 被测 bundle 的方向删除确认是 Modal.confirm 形态（onOk）', dirJudged.modal === true && dirJudged.popconfirm === false,
+    JSON.stringify(dirJudged));
+
   // 可选：核对本机已安装产物（存在时）。只在本机安装了 BossClaw 时运行，不影响 CI。
   const installedAsar = process.env.BOSSCLAW_INSTALLED_ASAR
     || (process.platform === 'win32' && process.env.LOCALAPPDATA
@@ -298,17 +388,38 @@ app.whenReady().then(async () => {
       const installedJudged = judgeDeleteConfirm(installedCode);
       ok('A10 本机已安装产物的删除确认是 Modal.confirm 形态', installedJudged.found && installedJudged.modal && !installedJudged.popconfirm,
         `已安装产物仍是旧版时本项失败 —— 说明「修复已安装」的说法不成立。实际：${JSON.stringify(installedJudged)}  ${installedAsar}`);
+      const directionsEntry = entries.find((e) => /^Directions-.*\.js$/.test(e.split(/[\\/]+/).pop() || ''));
+      const installedDirCode = directionsEntry ? asar.extractFile(installedAsar, directionsEntry.replace(/^[\\/]+/, '')).toString('utf8') : '';
+      const installedDirJudged = judgeDirectionsDelete(installedDirCode);
+      ok('A10 本机已安装产物的方向删除确认是 Modal.confirm 形态', installedDirJudged.found && installedDirJudged.modal && !installedDirJudged.popconfirm,
+        `已安装产物仍是旧版时本项失败 —— 实际：${JSON.stringify(installedDirJudged)}  ${installedAsar}`);
     } catch (e) {
       ok('A10 读取本机已安装产物', false, String((e && e.message) || e));
     }
   }
+
+  // 方向判据自检：同「正反例 + 反向」三件套（样本覆盖压缩/转义/多行三种产物形态）
+  const DIR_ESCAPED_ANCHOR = '\\u5220\\u9664\\u6295\\u9012\\u65B9\\u5411'; // 删除投递方向
+  const DIR_POPCONFIRM_SAMPLE = 'e.jsx(O,{title:"删除投递方向",description:`确定要删除「x」吗？`,onConfirm:()=>de(s),children:e.jsx(i,{})})';
+  const DIR_MODAL_SAMPLE = 'H.confirm({title:`删除投递方向「x」？`,content:"删除后可在「根据画像更新」中重新生成画像方向。",onOk:()=>{}})';
+  const DIR_POPCONFIRM_ESCAPED = 'e.jsx(O,{title:"' + DIR_ESCAPED_ANCHOR + '",onConfirm:()=>de(s)})';
+  const DIR_MODAL_ESCAPED = 'modal_default.confirm({title:' + BT + DIR_ESCAPED_ANCHOR + BT + 'x' + BT + ',onOk:()=>{}})';
+  const DIR_POPCONFIRM_MULTILINE = 'e.jsx(O, {\n        title: "删除投递方向",\n        onConfirm: () => de(s)\n      })';
+  const DIR_MODAL_MULTILINE = 'modal_default.confirm({\n        title: ' + BT + '删除投递方向「x」？' + BT + ',\n        onOk: () => {}\n      })';
+  const dirForms = [['压缩', DIR_POPCONFIRM_SAMPLE, DIR_MODAL_SAMPLE], ['转义', DIR_POPCONFIRM_ESCAPED, DIR_MODAL_ESCAPED], ['多行', DIR_POPCONFIRM_MULTILINE, DIR_MODAL_MULTILINE]];
+  for (const [label, oldS, newS] of dirForms) {
+    ok('A10 方向判据对旧版样本判为 Popconfirm（反例·' + label + '形态）', judgeDirectionsDelete(oldS).popconfirm === true);
+    ok('A10 方向判据对新版样本判为 Modal.confirm（正例·' + label + '形态）', judgeDirectionsDelete(newS).modal === true && judgeDirectionsDelete(newS).popconfirm === false);
+  }
+  ok('A10 方向判据不把旧版误判为新版', dirForms.every(([, o]) => !judgeDirectionsDelete(o).modal));
+  ok('A10 方向判据不把新版误判为旧版', dirForms.every(([, , n]) => !judgeDirectionsDelete(n).popconfirm));
 } catch (e) {
   ok('回归执行', false, String((e && e.stack) || e));
 } finally {
   try { rmSync(temporary, { recursive: true, force: true }); } catch { /* ignore */ }
 }
 
-console.log(`[任务删除确认回归] 通过 ${pass} 项，失败 ${fails.length} 项`);
+console.log(`[删除确认回归] 通过 ${pass} 项，失败 ${fails.length} 项`);
 if (fails.length) {
   for (const f of fails) console.error('  FAIL ' + f);
   process.exit(1);
