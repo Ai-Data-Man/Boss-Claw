@@ -8,6 +8,7 @@
 //   salary    -> 薪资区间（可选，见 SALARY_CODES）
 import type { AppConfig, DirectionPlan } from './types';
 import { selectedDirectionItems } from './directions';
+import { isRemoteLocation, normalizeRemoteLocation, remoteSearchKeyword } from './remoteJobs';
 
 // 搜索列表页基地址
 export const BASE_JOBS_URL = 'https://www.zhipin.com/web/geek/jobs';
@@ -48,6 +49,9 @@ export const CITY_CODES: Record<string, string> = {
   昆明: '101290100',
   南宁: '101300100',
   海口: '101310100',
+  // 襄阳（2026-12-06 实测）：101200400 是孝感、101200200 才是襄阳——BOSS 城市码无稳定
+  // 推算规则，必须逐城实测（登录 webview 打开 jobs?city=… 读页面标题）。
+  襄阳: '101200200',
 };
 
 // 职位类型：BOSS 的 jobType 编码
@@ -109,9 +113,11 @@ function isNoFilter(value: string | undefined | null): boolean {
   return !v || v === '不限' || v === '全部' || v === '不限制';
 }
 
-// ===== 运行时城市编码解析（合并硬编码表 + BOSS 官方城市表）=====
-// 硬编码 CITY_CODES 仅覆盖主要城市，用户设置的小城市会解析失败、导致搜索 URL 丢失 city 参数、
-// 被 BOSS 回退到当前定位城市。这里在运行时拉取 BOSS 官方 citysites.json 补全全量城市编码。
+// ===== 运行时城市编码解析（合并硬编码表 + BOSS 官方热门城市表）=====
+// 硬编码 CITY_CODES 覆盖主要城市 + 已实测的小城市；用户设置其余小城市时仍会解析失败、
+// 导致搜索 URL 丢失 city 参数、被 BOSS 回退到当前定位城市（采集启动时会有可见警告提示）。
+// 这里在运行时拉取 BOSS 官方 citysites.json 补热门城市编码——注意该接口**登录态与匿名
+// 都只返回 26 个热门城市**（2026-12-06 实测），并非全量表；全量表无公开程序化来源。
 const CITY_CACHE_KEY = 'bossclaw-city-codes';
 let extraCityCodes: Record<string, string> = {};
 let cityCodesPromise: Promise<void> | null = null;
@@ -120,16 +126,19 @@ function getResolvedCityMap(): Record<string, string> {
   return { ...CITY_CODES, ...extraCityCodes };
 }
 
-// 递归遍历城市树，收集所有 {name, code} / {cityName, cityCode} 对（兼容不同字段命名）
+// 递归遍历城市树，收集所有 {name, code} / {cityName, cityCode} 对（兼容不同字段命名）。
+// code 统一 String 化再校验：citysites.json 实测返回的 code 是**数字**（如 100010000），
+// 旧实现只收字符串导致整张表被丢弃、热门城市补全从未生效（2026-12-06 实测修复）。
 function walkCityTree(node: any, out: Record<string, string>): void {
   if (!node || typeof node !== 'object') return;
   if (Array.isArray(node)) {
     node.forEach((n) => walkCityTree(n, out));
     return;
   }
-  const code = node.code ?? node.cityCode ?? node.citycode;
+  const rawCode = node.code ?? node.cityCode ?? node.citycode;
   const name = node.name ?? node.cityName ?? node.cityname;
-  if (typeof code === 'string' && typeof name === 'string' && /^\d{9}$/.test(code)) {
+  const code = rawCode === undefined || rawCode === null ? '' : String(rawCode);
+  if (code && typeof name === 'string' && /^\d{9}$/.test(code)) {
     const cityName = String(name).replace(/市$/, '');
     out[cityName] = code;
     out[String(name)] = code;
@@ -301,6 +310,8 @@ export interface SearchQueueItem {
 export const RANDOM_COLLECT_LABEL = '随机岗位推荐';
 
 // 由「已确认投递方向 × 城市 × 求职类型」生成去重后的搜索 URL 队列，供工作台搜索采集使用
+// 「远程」是城市维度的特殊取值（见 remoteJobs.ts）：平台无远程筛选维度，远程只能靠
+// 关键词前缀召回 + 城市取全国。不填「远程」时本函数输出与改动前逐项相同（默认关闭不变量）。
 export function buildSearchQueue(directionPlan: DirectionPlan | null, config: AppConfig): SearchQueueItem[] {
   const locations = config.targetLocations?.filter(Boolean).length ? config.targetLocations : ['全国'];
   const employmentTypes = config.employmentTypes?.filter(Boolean).length ? config.employmentTypes : ['不限'];
@@ -317,6 +328,9 @@ export function buildSearchQueue(directionPlan: DirectionPlan | null, config: Ap
   // 此时「投递方向」只提供关键词，故不再参与遍历（各方向会生成同一 URL，被 seen 天然去重）。
   if (config.collectWithoutKeyword) {
     for (const location of locations) {
+      // 远程依赖关键词召回（平台无远程筛选维度）：无关键字模式下无法表达，跳过而非
+      // 静默退化成「全国无关键词推荐」（那会召回一堆坐班岗、污染远程语义）
+      if (isRemoteLocation(location)) continue;
       for (const employmentType of employmentTypes) {
         const url = buildJobSearchUrl({ city: location, jobType: employmentType, experience, degree, scale });
         if (seen.has(url)) continue;
@@ -343,15 +357,26 @@ export function buildSearchQueue(directionPlan: DirectionPlan | null, config: Ap
   // 城市优先遍历：完成当前城市全部关键词后再切下一城（对齐 AI-BossJob 的「多城市轮询」语义）
   for (const direction of directions) {
     for (const location of locations) {
+      // 远程组合：城市取「全国」（远程岗注册地遍布全国），关键词加「远程」前缀
+      const remote = isRemoteLocation(location);
+      const cityForUrl = remote ? '全国' : location;
+      const locationLabel = normalizeRemoteLocation(location);
       for (const keyword of direction.keywords) {
         for (const employmentType of employmentTypes) {
-          const url = buildJobSearchUrl({ keyword, city: location, jobType: employmentType, experience, degree, scale });
+          const url = buildJobSearchUrl({
+            keyword: remote ? remoteSearchKeyword(keyword) : keyword,
+            city: cityForUrl,
+            jobType: employmentType,
+            experience,
+            degree,
+            scale,
+          });
           if (seen.has(url)) continue;
           seen.add(url);
           queue.push({
             url,
             keyword,
-            location,
+            location: locationLabel,
             employmentType,
             experience: experience.join(','),
             degree: degree.join(','),

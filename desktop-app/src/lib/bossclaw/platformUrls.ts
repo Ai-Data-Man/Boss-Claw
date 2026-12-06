@@ -16,6 +16,7 @@ import type { AppConfig, DirectionPlan, HrActivityFilter, JobPlatform } from './
 import { HR_ACTIVITY_FILTER_LABEL } from './hrActivity';
 import { selectedDirectionItems } from './directions';
 import { buildJobSearchUrl, RANDOM_COLLECT_LABEL, type SearchQueueItem } from './searchUrl';
+import { isRemoteLocation, normalizeRemoteLocation, remoteSearchKeyword } from './remoteJobs';
 
 // ==================== 猎聘 liepin ====================
 export const LIEPIN_BASE_URL = 'https://www.liepin.com/zhaopin/';
@@ -467,6 +468,8 @@ export function buildPlatformSearchQueue(
   // 无关键字采集：同 buildSearchQueue —— 只删除关键词字段，其余筛选按用户设置保留。
   if (config.collectWithoutKeyword) {
     for (const location of locations) {
+      // 远程依赖关键词召回（平台无远程筛选维度）：无关键字模式下无法表达，跳过（同 buildSearchQueue）
+      if (isRemoteLocation(location)) continue;
       for (const employmentType of employmentTypes) {
         const url = buildPlatformSearchUrl(platform, {
           city: location, salary: config.salary, page: 1, criteria,
@@ -488,15 +491,20 @@ export function buildPlatformSearchQueue(
   const directions = selectedDirectionItems(directionPlan);
   for (const direction of directions) {
     for (const location of locations) {
+      // 远程组合：城市取「全国」，关键词加「远程」前缀（同 buildSearchQueue；猎聘/智联/51job
+      // 均无远程筛选维度，实测关键词召回质量好——语义多写在标题里）
+      const remote = isRemoteLocation(location);
+      const cityForUrl = remote ? '全国' : location;
+      const locationLabel = normalizeRemoteLocation(location);
       for (const keyword of direction.keywords) {
         for (const employmentType of employmentTypes) {
           const url = buildPlatformSearchUrl(platform, {
-            keyword, city: location, salary: config.salary, page: 1, criteria,
+            keyword: remote ? remoteSearchKeyword(keyword) : keyword, city: cityForUrl, salary: config.salary, page: 1, criteria,
           });
           if (seen.has(url)) continue;
           seen.add(url);
           queue.push({
-            platform, url, keyword, location, employmentType, criteria,
+            platform, url, keyword, location: locationLabel, employmentType, criteria,
             directionId: direction.id,
             directionName: direction.name,
             directionPriority: direction.priority,

@@ -1,0 +1,557 @@
+{
+ "boss": [
+  {
+   "url": "https://www.zhipin.com/web/geek/jobs?query=%E5%90%8E%E7%AB%AF%E5%BC%80%E5%8F%91%E5%B7%A5%E7%A8%8B%E5%B8%88&city=101200200&jobType=1901",
+   "keyword": "后端开发工程师",
+   "location": "襄阳",
+   "employmentType": "全职",
+   "experience": "",
+   "degree": "",
+   "scale": "不限",
+   "directionId": "d1",
+   "directionName": "后端开发工程师",
+   "directionPriority": 1,
+   "directionScore": 80
+  },
+  {
+   "url": "https://www.zhipin.com/web/geek/jobs?query=Java%E5%BC%80%E5%8F%91&city=101200200&jobType=1901",
+   "keyword": "Java开发",
+   "location": "襄阳",
+   "employmentType": "全职",
+   "experience": "",
+   "degree": "",
+   "scale": "不限",
+   "directionId": "d1",
+   "directionName": "后端开发工程师",
+   "directionPriority": 1,
+   "directionScore": 80
+  },
+  {
+   "url": "https://www.zhipin.com/web/geek/jobs?query=%E5%90%8E%E7%AB%AF%E5%BC%80%E5%8F%91%E5%B7%A5%E7%A8%8B%E5%B8%88&city=101200100&jobType=1901",
+   "keyword": "后端开发工程师",
+   "location": "武汉",
+   "employmentType": "全职",
+   "experience": "",
+   "degree": "",
+   "scale": "不限",
+   "directionId": "d1",
+   "directionName": "后端开发工程师",
+   "directionPriority": 1,
+   "directionScore": 80
+  },
+  {
+   "url": "https://www.zhipin.com/web/geek/jobs?query=Java%E5%BC%80%E5%8F%91&city=101200100&jobType=1901",
+   "keyword": "Java开发",
+   "location": "武汉",
+   "employmentType": "全职",
+   "experience": "",
+   "degree": "",
+   "scale": "不限",
+   "directionId": "d1",
+   "directionName": "后端开发工程师",
+   "directionPriority": 1,
+   "directionScore": 80
+  },
+  {
+   "url": "https://www.zhipin.com/web/geek/jobs?query=%E8%BF%90%E7%BB%B4%E5%B7%A5%E7%A8%8B%E5%B8%88&city=101200200&jobType=1901",
+   "keyword": "运维工程师",
+   "location": "襄阳",
+   "employmentType": "全职",
+   "experience": "",
+   "degree": "",
+   "scale": "不限",
+   "directionId": "d2",
+   "directionName": "运维工程师",
+   "directionPriority": 2,
+   "directionScore": 75
+  },
+  {
+   "url": "https://www.zhipin.com/web/geek/jobs?query=%E8%BF%90%E7%BB%B4%E5%B7%A5%E7%A8%8B%E5%B8%88&city=101200100&jobType=1901",
+   "keyword": "运维工程师",
+   "location": "武汉",
+   "employmentType": "全职",
+   "experience": "",
+   "degree": "",
+   "scale": "不限",
+   "directionId": "d2",
+   "directionName": "运维工程师",
+   "directionPriority": 2,
+   "directionScore": 75
+  }
+ ],
+ "bossNoLoc": [
+  {
+   "url": "https://www.zhipin.com/web/geek/jobs?query=%E5%90%8E%E7%AB%AF%E5%BC%80%E5%8F%91%E5%B7%A5%E7%A8%8B%E5%B8%88&city=100010000&jobType=1901",
+   "keyword": "后端开发工程师",
+   "location": "全国",
+   "employmentType": "全职",
+   "experience": "",
+   "degree": "",
+   "scale": "不限",
+   "directionId": "d1",
+   "directionName": "后端开发工程师",
+   "directionPriority": 1,
+   "directionScore": 80
+  },
+  {
+   "url": "https://www.zhipin.com/web/geek/jobs?query=Java%E5%BC%80%E5%8F%91&city=100010000&jobType=1901",
+   "keyword": "Java开发",
+   "location": "全国",
+   "employmentType": "全职",
+   "experience": "",
+   "degree": "",
+   "scale": "不限",
+   "directionId": "d1",
+   "directionName": "后端开发工程师",
+   "directionPriority": 1,
+   "directionScore": 80
+  },
+  {
+   "url": "https://www.zhipin.com/web/geek/jobs?query=%E8%BF%90%E7%BB%B4%E5%B7%A5%E7%A8%8B%E5%B8%88&city=100010000&jobType=1901",
+   "keyword": "运维工程师",
+   "location": "全国",
+   "employmentType": "全职",
+   "experience": "",
+   "degree": "",
+   "scale": "不限",
+   "directionId": "d2",
+   "directionName": "运维工程师",
+   "directionPriority": 2,
+   "directionScore": 75
+  }
+ ],
+ "bossNoKw": [
+  {
+   "url": "https://www.zhipin.com/web/geek/jobs?city=101200200&jobType=1901",
+   "keyword": "",
+   "location": "襄阳",
+   "employmentType": "全职",
+   "experience": "",
+   "degree": "",
+   "scale": "不限",
+   "directionId": "",
+   "directionName": "随机岗位推荐",
+   "directionPriority": 0,
+   "directionScore": 0
+  },
+  {
+   "url": "https://www.zhipin.com/web/geek/jobs?city=101200100&jobType=1901",
+   "keyword": "",
+   "location": "武汉",
+   "employmentType": "全职",
+   "experience": "",
+   "degree": "",
+   "scale": "不限",
+   "directionId": "",
+   "directionName": "随机岗位推荐",
+   "directionPriority": 0,
+   "directionScore": 0
+  }
+ ],
+ "liepin": [
+  {
+   "platform": "liepin",
+   "url": "https://www.liepin.com/zhaopin/?city=410&dq=410&currentPage=0&key=%E5%90%8E%E7%AB%AF%E5%BC%80%E5%8F%91%E5%B7%A5%E7%A8%8B%E5%B8%88",
+   "keyword": "后端开发工程师",
+   "location": "襄阳",
+   "employmentType": "全职",
+   "criteria": {
+    "salary": "不限",
+    "experiences": [],
+    "degrees": [],
+    "companyScale": "不限",
+    "employmentTypes": [
+     "全职"
+    ],
+    "financing": []
+   },
+   "directionId": "d1",
+   "directionName": "后端开发工程师",
+   "directionPriority": 1,
+   "directionScore": 80
+  },
+  {
+   "platform": "liepin",
+   "url": "https://www.liepin.com/zhaopin/?city=410&dq=410&currentPage=0&key=Java%E5%BC%80%E5%8F%91",
+   "keyword": "Java开发",
+   "location": "襄阳",
+   "employmentType": "全职",
+   "criteria": {
+    "salary": "不限",
+    "experiences": [],
+    "degrees": [],
+    "companyScale": "不限",
+    "employmentTypes": [
+     "全职"
+    ],
+    "financing": []
+   },
+   "directionId": "d1",
+   "directionName": "后端开发工程师",
+   "directionPriority": 1,
+   "directionScore": 80
+  },
+  {
+   "platform": "liepin",
+   "url": "https://www.liepin.com/zhaopin/?city=170020&dq=170020&currentPage=0&key=%E5%90%8E%E7%AB%AF%E5%BC%80%E5%8F%91%E5%B7%A5%E7%A8%8B%E5%B8%88",
+   "keyword": "后端开发工程师",
+   "location": "武汉",
+   "employmentType": "全职",
+   "criteria": {
+    "salary": "不限",
+    "experiences": [],
+    "degrees": [],
+    "companyScale": "不限",
+    "employmentTypes": [
+     "全职"
+    ],
+    "financing": []
+   },
+   "directionId": "d1",
+   "directionName": "后端开发工程师",
+   "directionPriority": 1,
+   "directionScore": 80
+  },
+  {
+   "platform": "liepin",
+   "url": "https://www.liepin.com/zhaopin/?city=170020&dq=170020&currentPage=0&key=Java%E5%BC%80%E5%8F%91",
+   "keyword": "Java开发",
+   "location": "武汉",
+   "employmentType": "全职",
+   "criteria": {
+    "salary": "不限",
+    "experiences": [],
+    "degrees": [],
+    "companyScale": "不限",
+    "employmentTypes": [
+     "全职"
+    ],
+    "financing": []
+   },
+   "directionId": "d1",
+   "directionName": "后端开发工程师",
+   "directionPriority": 1,
+   "directionScore": 80
+  },
+  {
+   "platform": "liepin",
+   "url": "https://www.liepin.com/zhaopin/?city=410&dq=410&currentPage=0&key=%E8%BF%90%E7%BB%B4%E5%B7%A5%E7%A8%8B%E5%B8%88",
+   "keyword": "运维工程师",
+   "location": "襄阳",
+   "employmentType": "全职",
+   "criteria": {
+    "salary": "不限",
+    "experiences": [],
+    "degrees": [],
+    "companyScale": "不限",
+    "employmentTypes": [
+     "全职"
+    ],
+    "financing": []
+   },
+   "directionId": "d2",
+   "directionName": "运维工程师",
+   "directionPriority": 2,
+   "directionScore": 75
+  },
+  {
+   "platform": "liepin",
+   "url": "https://www.liepin.com/zhaopin/?city=170020&dq=170020&currentPage=0&key=%E8%BF%90%E7%BB%B4%E5%B7%A5%E7%A8%8B%E5%B8%88",
+   "keyword": "运维工程师",
+   "location": "武汉",
+   "employmentType": "全职",
+   "criteria": {
+    "salary": "不限",
+    "experiences": [],
+    "degrees": [],
+    "companyScale": "不限",
+    "employmentTypes": [
+     "全职"
+    ],
+    "financing": []
+   },
+   "directionId": "d2",
+   "directionName": "运维工程师",
+   "directionPriority": 2,
+   "directionScore": 75
+  }
+ ],
+ "zhaopin": [
+  {
+   "platform": "zhaopin",
+   "url": "https://www.zhaopin.com/sou//p1?kw=%E5%90%8E%E7%AB%AF%E5%BC%80%E5%8F%91%E5%B7%A5%E7%A8%8B%E5%B8%88&et=2",
+   "keyword": "后端开发工程师",
+   "location": "襄阳",
+   "employmentType": "全职",
+   "criteria": {
+    "salary": "不限",
+    "experiences": [],
+    "degrees": [],
+    "companyScale": "不限",
+    "employmentTypes": [
+     "全职"
+    ],
+    "financing": []
+   },
+   "directionId": "d1",
+   "directionName": "后端开发工程师",
+   "directionPriority": 1,
+   "directionScore": 80
+  },
+  {
+   "platform": "zhaopin",
+   "url": "https://www.zhaopin.com/sou//p1?kw=Java%E5%BC%80%E5%8F%91&et=2",
+   "keyword": "Java开发",
+   "location": "襄阳",
+   "employmentType": "全职",
+   "criteria": {
+    "salary": "不限",
+    "experiences": [],
+    "degrees": [],
+    "companyScale": "不限",
+    "employmentTypes": [
+     "全职"
+    ],
+    "financing": []
+   },
+   "directionId": "d1",
+   "directionName": "后端开发工程师",
+   "directionPriority": 1,
+   "directionScore": 80
+  },
+  {
+   "platform": "zhaopin",
+   "url": "https://www.zhaopin.com/sou/jl736/p1?kw=%E5%90%8E%E7%AB%AF%E5%BC%80%E5%8F%91%E5%B7%A5%E7%A8%8B%E5%B8%88&et=2",
+   "keyword": "后端开发工程师",
+   "location": "武汉",
+   "employmentType": "全职",
+   "criteria": {
+    "salary": "不限",
+    "experiences": [],
+    "degrees": [],
+    "companyScale": "不限",
+    "employmentTypes": [
+     "全职"
+    ],
+    "financing": []
+   },
+   "directionId": "d1",
+   "directionName": "后端开发工程师",
+   "directionPriority": 1,
+   "directionScore": 80
+  },
+  {
+   "platform": "zhaopin",
+   "url": "https://www.zhaopin.com/sou/jl736/p1?kw=Java%E5%BC%80%E5%8F%91&et=2",
+   "keyword": "Java开发",
+   "location": "武汉",
+   "employmentType": "全职",
+   "criteria": {
+    "salary": "不限",
+    "experiences": [],
+    "degrees": [],
+    "companyScale": "不限",
+    "employmentTypes": [
+     "全职"
+    ],
+    "financing": []
+   },
+   "directionId": "d1",
+   "directionName": "后端开发工程师",
+   "directionPriority": 1,
+   "directionScore": 80
+  },
+  {
+   "platform": "zhaopin",
+   "url": "https://www.zhaopin.com/sou//p1?kw=%E8%BF%90%E7%BB%B4%E5%B7%A5%E7%A8%8B%E5%B8%88&et=2",
+   "keyword": "运维工程师",
+   "location": "襄阳",
+   "employmentType": "全职",
+   "criteria": {
+    "salary": "不限",
+    "experiences": [],
+    "degrees": [],
+    "companyScale": "不限",
+    "employmentTypes": [
+     "全职"
+    ],
+    "financing": []
+   },
+   "directionId": "d2",
+   "directionName": "运维工程师",
+   "directionPriority": 2,
+   "directionScore": 75
+  },
+  {
+   "platform": "zhaopin",
+   "url": "https://www.zhaopin.com/sou/jl736/p1?kw=%E8%BF%90%E7%BB%B4%E5%B7%A5%E7%A8%8B%E5%B8%88&et=2",
+   "keyword": "运维工程师",
+   "location": "武汉",
+   "employmentType": "全职",
+   "criteria": {
+    "salary": "不限",
+    "experiences": [],
+    "degrees": [],
+    "companyScale": "不限",
+    "employmentTypes": [
+     "全职"
+    ],
+    "financing": []
+   },
+   "directionId": "d2",
+   "directionName": "运维工程师",
+   "directionPriority": 2,
+   "directionScore": 75
+  }
+ ],
+ "job51": [
+  {
+   "platform": "job51",
+   "url": "https://we.51job.com/pc/search?keyword=%E5%90%8E%E7%AB%AF%E5%BC%80%E5%8F%91%E5%B7%A5%E7%A8%8B%E5%B8%88",
+   "keyword": "后端开发工程师",
+   "location": "襄阳",
+   "employmentType": "全职",
+   "criteria": {
+    "salary": "不限",
+    "experiences": [],
+    "degrees": [],
+    "companyScale": "不限",
+    "employmentTypes": [
+     "全职"
+    ],
+    "financing": []
+   },
+   "directionId": "d1",
+   "directionName": "后端开发工程师",
+   "directionPriority": 1,
+   "directionScore": 80
+  },
+  {
+   "platform": "job51",
+   "url": "https://we.51job.com/pc/search?keyword=Java%E5%BC%80%E5%8F%91",
+   "keyword": "Java开发",
+   "location": "襄阳",
+   "employmentType": "全职",
+   "criteria": {
+    "salary": "不限",
+    "experiences": [],
+    "degrees": [],
+    "companyScale": "不限",
+    "employmentTypes": [
+     "全职"
+    ],
+    "financing": []
+   },
+   "directionId": "d1",
+   "directionName": "后端开发工程师",
+   "directionPriority": 1,
+   "directionScore": 80
+  },
+  {
+   "platform": "job51",
+   "url": "https://we.51job.com/pc/search?jobArea=100000&keyword=%E5%90%8E%E7%AB%AF%E5%BC%80%E5%8F%91%E5%B7%A5%E7%A8%8B%E5%B8%88",
+   "keyword": "后端开发工程师",
+   "location": "武汉",
+   "employmentType": "全职",
+   "criteria": {
+    "salary": "不限",
+    "experiences": [],
+    "degrees": [],
+    "companyScale": "不限",
+    "employmentTypes": [
+     "全职"
+    ],
+    "financing": []
+   },
+   "directionId": "d1",
+   "directionName": "后端开发工程师",
+   "directionPriority": 1,
+   "directionScore": 80
+  },
+  {
+   "platform": "job51",
+   "url": "https://we.51job.com/pc/search?jobArea=100000&keyword=Java%E5%BC%80%E5%8F%91",
+   "keyword": "Java开发",
+   "location": "武汉",
+   "employmentType": "全职",
+   "criteria": {
+    "salary": "不限",
+    "experiences": [],
+    "degrees": [],
+    "companyScale": "不限",
+    "employmentTypes": [
+     "全职"
+    ],
+    "financing": []
+   },
+   "directionId": "d1",
+   "directionName": "后端开发工程师",
+   "directionPriority": 1,
+   "directionScore": 80
+  },
+  {
+   "platform": "job51",
+   "url": "https://we.51job.com/pc/search?keyword=%E8%BF%90%E7%BB%B4%E5%B7%A5%E7%A8%8B%E5%B8%88",
+   "keyword": "运维工程师",
+   "location": "襄阳",
+   "employmentType": "全职",
+   "criteria": {
+    "salary": "不限",
+    "experiences": [],
+    "degrees": [],
+    "companyScale": "不限",
+    "employmentTypes": [
+     "全职"
+    ],
+    "financing": []
+   },
+   "directionId": "d2",
+   "directionName": "运维工程师",
+   "directionPriority": 2,
+   "directionScore": 75
+  },
+  {
+   "platform": "job51",
+   "url": "https://we.51job.com/pc/search?jobArea=100000&keyword=%E8%BF%90%E7%BB%B4%E5%B7%A5%E7%A8%8B%E5%B8%88",
+   "keyword": "运维工程师",
+   "location": "武汉",
+   "employmentType": "全职",
+   "criteria": {
+    "salary": "不限",
+    "experiences": [],
+    "degrees": [],
+    "companyScale": "不限",
+    "employmentTypes": [
+     "全职"
+    ],
+    "financing": []
+   },
+   "directionId": "d2",
+   "directionName": "运维工程师",
+   "directionPriority": 2,
+   "directionScore": 75
+  }
+ ],
+ "normalize": {
+  "a": [
+   "襄阳",
+   "武汉"
+  ],
+  "b": [
+   "武汉",
+   "襄阳"
+  ],
+  "c": [
+   "杭州"
+  ],
+  "d": []
+ },
+ "hard": {
+  "inCity": [],
+  "outCity": [
+   "岗位地点「宁波·鄞州区」不在目标城市（襄阳）"
+  ],
+  "undecidable": [],
+  "empty": []
+ }
+}
