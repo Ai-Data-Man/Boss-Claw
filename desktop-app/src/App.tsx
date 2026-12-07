@@ -19,6 +19,9 @@ import StatusBar from './components/StatusBar';
 import TitleBar from './components/TitleBar';
 import { ErrorBoundary, SkeletonCard } from './components/feedback';
 import { useAutoChatStore } from './store/useAutoChatStore';
+import { useDataStore } from './store/useDataStore';
+import { useRuntimeLogsStore } from './store/useRuntimeLogsStore';
+import { collectGhostRunPatches } from './lib/bossclaw/ghostTaskRuns';
 
 // 数据版本号：与主进程 main.cjs 的 DATA_VERSION 对齐，v3 重建后首次启动清空旧数据
 const DATA_VERSION = 'v3-rebuild-20260815';
@@ -61,6 +64,25 @@ const PRELOAD_PAGES: Array<() => Promise<unknown>> = [
   () => import('./pages/Settings'),
 ];
 
+// ===== 重启鬼卡片收口（2026-12-07）=====
+// 判据与语义见 lib/bossclaw/ghostTaskRuns.ts（纯函数、唯一权威）：卡片 updatedAt 早于本
+// 渲染层会话起点 → 上一会话遗留（活跃卡时间戳恒新，不会误杀）。
+const SESSION_START = Date.now();
+let ghostRunsSettled = false;
+function settleGhostTaskRuns() {
+  if (ghostRunsSettled) return;
+  ghostRunsSettled = true;
+  const { taskRuns, updateTaskRun } = useDataStore.getState();
+  const patches = collectGhostRunPatches(taskRuns, SESSION_START);
+  for (const p of patches) updateTaskRun(p.id, p);
+  if (patches.length) {
+    useRuntimeLogsStore.getState().addLog(
+      'warn',
+      `检测到 ${patches.length} 张任务卡片停留在「运行中/排队中」（应用重启中断，引擎在页面内、随页面消亡），已标记为中断——在「任务进度」点「继续」可重新发起`,
+    );
+  }
+}
+
 export default function App() {
   const activeRoute = useAppStore((s) => s.activeRoute);
   // P28：从 ThemeProvider 上下文复用 Root 算好的 effective，避免 App 再各自持有一份 matchMedia 监听
@@ -72,6 +94,9 @@ export default function App() {
     Object.entries(vars).forEach(([k, v]) => root.style.setProperty(k, v));
     root.setAttribute('data-theme', effective);
   }, [effective]);
+
+  // 重启鬼卡片收口（一次性）：见 settleGhostTaskRuns 的判定注释
+  useEffect(() => { settleGhostTaskRuns(); }, []);
 
   // 托盘常驻 / 系统通知偏好同步到主进程（权威值在 AppConfig，主进程只做镜像）。
   // 主进程的关窗拦截与通知发送都读这份镜像，因此这里必须「一变更就推」：
