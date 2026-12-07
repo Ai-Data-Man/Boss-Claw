@@ -13,6 +13,7 @@ import { useRuntimeLogsStore } from '@/store/useRuntimeLogsStore';
 import { useSettingsStore } from '@/store/useSettingsStore';
 import {
   camoufoxChat, camoufoxChatWatch, camoufoxRestart, isCamoufoxStopCode, isCamoufoxEnvCode,
+  isPermanentCamoufoxFailure,
   type CamoufoxChatResult, type ChatHistoryEntry, type ChatWatchConversation,
 } from '@/lib/bossclaw/camoufox';
 import {
@@ -138,13 +139,16 @@ function looksEngineDown(r: CamoufoxChatResult): boolean {
  * guard（2026-12 外部接管）：第一次调用与每次重启重试之前都检查；为假（模式切换作废 / 用户停止 /
  * 原运行已被新运行取代）时不再调用发送闭包——闭包捕获的是生成时的回复文本，等待数分钟后
  * 旧回复不能再发出去（F41、F51）。
+ * 永久性止损（2026-12-07）：重启返回 not-ready 且原因命中 isPermanentCamoufoxFailure
+ * （内核未下载 / 无 Python / 依赖安装中）时，重启不可能成功——首轮即返回 dead + deadReason，
+ * 不再空转 3 轮 24s+；调用方把原因写进岗位错误与日志（含安装指引），替代误导性的「多次重启失败」。
  */
 async function chatWithEngineRecovery(
   send: () => Promise<CamoufoxChatResult>,
   jobTitle: string,
   platform = 'boss',
   guard?: () => boolean
-): Promise<{ result: CamoufoxChatResult; dead: boolean }> {
+): Promise<{ result: CamoufoxChatResult; dead: boolean; deadReason?: string }> {
   const guardOk = () => (guard ? guard() : true);
   const guardBlocked = (): { result: CamoufoxChatResult; dead: boolean } => ({
     result: { ok: false, sent: false, error: '本轮回复未发送（模式已切换或已停止）', invalidated: true } as CamoufoxChatResult,
@@ -166,11 +170,23 @@ async function chatWithEngineRecovery(
       errorDetail: String(result?.error || result?.message || ''),
     });
     let ready = false;
+    let restartMsg = '';
     try {
       const st = await camoufoxRestart(platform);
       ready = Boolean(st?.ready);
+      restartMsg = String(st?.message || '');
     } catch {
       ready = false;
+    }
+    // 永久性故障（内核未装/无 Python/安装中）：重启无解，立即止损并携带原因
+    if (!ready && isPermanentCamoufoxFailure(restartMsg)) {
+      useRuntimeLogsStore.getState().addChatLog({
+        level: 'error',
+        stage: 'system',
+        jobTitle,
+        msg: `❌ Camoufox 引擎不可用（${restartMsg}）——重启无法解决，请到「设置 → Camoufox 隐身引擎」安装内核并扫码登录后再启用自动沟通。`,
+      });
+      return { result, dead: true, deadReason: restartMsg };
     }
     await sleep(ENGINE_RESTART_WAIT_MS);
     // 等待（重启 + 冷却）之后重查：等待期间发生切换/停止同样不再重试发送
@@ -487,19 +503,23 @@ async function chatJob(item: PendingItem, run: EngineRun): Promise<ChatJobOutcom
       resumeImages,
     };
     const initial = await chatWithEngineRecovery(() => camoufoxChat(jobId, greeting, baseOpts), title, platform);
-      // Camoufox 引擎多次重启仍失败 → 自动停止自动沟通（不误触关闭即停，也不标记岗位为死失败）
+      // Camoufox 引擎不可用（多次重启失败 / 永久性未就绪）→ 自动停止自动沟通（不误触关闭即停，也不标记岗位为死失败）
       if (initial.dead) {
-        updatePending(item.id, { status: 'failed', error: 'Camoufox 引擎多次重启失败，自动沟通已停止', retryable: true });
+        // 永久性原因（内核未装/无 Python）：写明原因与安装指引；瞬态故障维持原口径
+        const failMsg = initial.deadReason
+          ? `Camoufox 引擎未就绪：${initial.deadReason}（请到「设置 → Camoufox 隐身引擎」安装后再试）`
+          : 'Camoufox 引擎多次重启失败，自动沟通已停止';
+        updatePending(item.id, { status: 'failed', error: failMsg, retryable: true });
         addChatLog({
           level: 'error',
           stage: 'system',
           jobId,
           jobTitle: title,
           company,
-          msg: '❌ Camoufox 引擎多次重启失败，自动沟通已自动停止',
-          errorDetail: '请检查引擎/登录态后重试。',
+          msg: '❌ 自动沟通已自动停止',
+          errorDetail: `${failMsg}。请检查引擎（安装/登录态）后重试。`,
         });
-        addLog('error', `Camoufox 引擎多次重启失败，自动沟通已停止：${title}`);
+        addLog('error', `${failMsg}：${title}`);
         return 'stop';
       }
       let result = initial.result;

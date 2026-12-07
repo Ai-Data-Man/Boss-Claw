@@ -80,6 +80,23 @@ useDataStore.setState({
   directionPlan: { version: 1, items: [fixtureItem], confirmed: true, updatedAt: now, appliedAt: 0, profileSignature: '' },
 });
 
+// C 组夹具：三个岗位记录（待确认 / 失败 / 投递中）——验证删除口径（仅确认入队不可删）
+const mkJob = (id: string, status: string, title: string): any => ({
+  id,
+  job: { title, company: '夹具公司', platform: 'boss', url: 'https://example.com/job', jobId: 'fixjob' + id, salary: '', location: '武汉' },
+  deliveryGreeting: '夹具招呼语',
+  status,
+  createdAt: now,
+  retryCount: 0,
+});
+useDataStore.setState({
+  pending: [
+    mkJob('job_fixture_pending', 'pending', '夹具待确认岗位'),
+    mkJob('job_fixture_failed', 'failed', '夹具失败岗位'),
+    mkJob('job_fixture_queue', 'approved_queue', '夹具投递中岗位'),
+  ],
+});
+
 const host = document.createElement('div');
 document.body.appendChild(host);
 createRoot(host).render(
@@ -132,6 +149,7 @@ const waitModalClosed = async () => { for (let i = 0; i < 80 && visibleModal(); 
 
 const results: any[] = [];
 const dirResults: any[] = [];
+const jobResults: any[] = [];
 window.__run = async function () {
   // ===== A1–A5：连续 3 次打开/取消，每次都必须可见、完整在视口内、确认按钮可点 =====
   for (let round = 1; round <= 3; round += 1) {
@@ -213,7 +231,34 @@ window.__run = async function () {
   await waitModalClosed();
   if (dirItemExists()) throw new Error('确认删除后方向仍在');
 
-  return { results, dirResults, reducedMotion: matchMedia('(prefers-reduced-motion: reduce)').matches };
+  // ===== C 组（岗位记录删除口径）：只有确认入队不可删，其余可删 =====
+  // C1：待确认卡有删除按钮（原缺陷：无按钮且守卫拦截 → 「刚采集的岗位删不了」）
+  const jobCard = (title: string) => [...document.querySelectorAll('.job-card')].find((c) => c.textContent?.includes(title)) || null;
+  const jobDelBtn = (title: string) => {
+    const card = jobCard(title);
+    return card ? [...card.querySelectorAll('button')].find((b) => /^删除$/.test((b.textContent || '').trim())) : null;
+  };
+  const jobExists = (id: string) => (useDataStore.getState().pending || []).some((p: any) => p.id === id);
+  if (!jobDelBtn('夹具待确认岗位')) throw new Error('C1 待确认岗位卡缺少「删除」按钮（旧版缺陷：无按钮）');
+  if (!jobDelBtn('夹具失败岗位')) throw new Error('C1 失败岗位卡缺少「删除」按钮');
+  if (jobDelBtn('夹具投递中岗位')) throw new Error('C1 投递中（已确认入队）岗位卡不应有「删除」按钮');
+  const jobRec: any = {};
+  // C2：待确认岗位删除 → 居中 Modal 确认 → 记录消失（Modal 而非 Popconfirm——弹层屏外根因）
+  humanClick(jobDelBtn('夹具待确认岗位')!);
+  let jobModal: Element | null = await waitModalOpen();
+  if (!jobModal) throw new Error('C2 点删除后未出现确认弹窗（Popconfirm 弹层屏外即无反馈，此断言即抓该缺陷）');
+  await sleep(450);
+  jobModal = visibleModal() || jobModal;
+  const jRect = rectOf(jobModal);
+  jobRec.modalFullyIn = fullyIn(jRect);
+  jobRec.title = (jobModal.querySelector('.ant-modal-confirm-title') || jobModal).textContent?.trim().slice(0, 40);
+  if (!jobRec.modalFullyIn) throw new Error('C2 确认弹窗未完整落在视口内 ' + JSON.stringify(jRect));
+  humanClick(btnByText(jobModal, /确认删除/)!);
+  await waitModalClosed();
+  if (jobExists('job_fixture_pending')) throw new Error('C2 确认删除后待确认岗位仍在');
+  jobResults.push(jobRec);
+
+  return { results, dirResults, jobResults, reducedMotion: matchMedia('(prefers-reduced-motion: reduce)').matches };
 };
 `,
       loader: 'tsx', resolveDir: root,
@@ -279,6 +324,11 @@ app.whenReady().then(async () => {
       Array.isArray(run.dirResults) && run.dirResults.length === 3 && run.dirResults.every((r) => r.modalFullyIn && r.okBtnClickable),
       JSON.stringify(run.dirResults));
     ok(`[${tag}] B 组方向确认弹窗标题正确`, Array.isArray(run.dirResults) && run.dirResults.every((r) => /删除投递方向/.test(r.title)));
+    // C 组（岗位记录删除口径——run.ok 已覆盖 C1/C2 的 throw 路径，此处断言 Modal 几何与标题）
+    ok(`[${tag}] C 组待确认岗位删除弹窗完整在视口内且为居中 Modal`,
+      Array.isArray(run.jobResults) && run.jobResults.length === 1 && run.jobResults[0].modalFullyIn,
+      JSON.stringify(run.jobResults));
+    ok(`[${tag}] C 组岗位删除弹窗标题正确`, Array.isArray(run.jobResults) && run.jobResults.every((r) => /删除岗位记录/.test(r.title)));
   };
 
   // ① 系统默认环境（跟随系统设置；因机而异，不强求 reducedMotion 取值）
@@ -308,6 +358,20 @@ app.whenReady().then(async () => {
     .replace(/\/\*[\s\S]*?\*\//g, '');
   ok('A9 方向删除确认不再使用 Popconfirm（连 import 一并移除）', !directionsCode.includes('Popconfirm'));
   ok('A9 方向删除确认使用 Modal.confirm', /const onDelete[\s\S]*?Modal\.confirm\(/.test(directionsCode));
+  // C 组源码守卫：两页岗位删除全 Modal.confirm，且删除口径含「待确认」（用户口径：仅确认入队不删）
+  const tasksCode = tasks
+    .replace(/^\s*\/\/.*$/gm, '')
+    .replace(/\/\*[\s\S]*?\*\//g, '');
+  ok('A9 任务进度页岗位删除不再使用 Popconfirm（连 import 一并移除）', !tasksCode.includes('Popconfirm'));
+  ok('A9 任务进度页岗位删除口径含待确认（DELETABLE_STATUSES）', /DELETABLE_STATUSES\s*=\s*\[[^\]]*'pending'/.test(tasksCode));
+  ok('A9 任务进度页岗位删除使用 Modal.confirm', /const onDeleteItem[\s\S]*?Modal\.confirm\(/.test(tasksCode));
+  const wbSrc = readFileSync(join(root, 'src', 'pages', 'Workbench.tsx'), 'utf8');
+  const wbCode = wbSrc
+    .replace(/^\s*\/\/.*$/gm, '')
+    .replace(/\/\*[\s\S]*?\*\//g, '');
+  ok('A9 工作台岗位删除不再使用 Popconfirm（连 import 一并移除）', !wbCode.includes('Popconfirm'));
+  ok('A9 工作台岗位删除口径含待确认（DELETABLE_STATUSES）', /DELETABLE_STATUSES\s*=\s*\[[^\]]*'pending'/.test(wbCode));
+  ok('A9 工作台岗位删除使用 Modal.confirm', /const onDeleteTerminal[\s\S]*?Modal\.confirm\(/.test(wbCode));
 
   // ===== A10：产物结构判据（对「构建产物」按调用形态判断，不依赖源码标识符）=====
   // 为什么需要：2026-12-06 的教训——用「含某句文案」判版本（新旧两版都有该文案）、用「不含 Popconfirm
@@ -374,6 +438,42 @@ app.whenReady().then(async () => {
   ok('A10 被测 bundle 的方向删除确认是 Modal.confirm 形态（onOk）', dirJudged.modal === true && dirJudged.popconfirm === false,
     JSON.stringify(dirJudged));
 
+  // ===== A10（岗位记录删除）：第三组产物结构判据（C 组对应）=====
+  // 新形态锚点「删除岗位记录「」只在新版出现（Modal.confirm 模板 title）；旧形态是
+  // Popconfirm（Tasks 旧 title 为普通字符串「删除该已投递岗位？」、Workbench 旧 title 为
+  // 模板「删除该${statusLabel}岗位？」）。旧版跑 judge 时 found=false —— found 断言即抓旧产物。
+  const judgeDeleteItem = (rawCode) => {
+    const code = decodeEscapes(rawCode);
+    const at = code.indexOf('删除岗位记录「');
+    if (at < 0) {
+      // 旧形态探测（变异检测用）：Popconfirm title 含「删除该…岗位」且带 onConfirm
+      const oldPop = /title:\s*["'`]删除该[^"'`]{0,12}岗位[？?]/.test(code) && /onConfirm:/.test(code);
+      return { found: false, popconfirm: oldPop, modal: false };
+    }
+    const around = code.slice(Math.max(0, at - 200), at + 700);
+    return {
+      found: true,
+      popconfirm: /onConfirm:/.test(around) || /title:\s*["'`]删除该[^"'`]{0,12}岗位[？?]/.test(around),
+      modal: /\.confirm\(\s*\{\s*title:\s*`/.test(around) && /onOk:/.test(around),
+    };
+  };
+  const itemJudgedTasks = judgeDeleteItem(bundleSrc);
+  const itemJudgedWb = judgeDeleteItem(bundleSrc);
+  ok('A10 产物结构判据能找到岗位删除确认代码（Tasks + Workbench 共用同一 bundle）', itemJudgedTasks.found === true);
+  ok('A10 被测 bundle 的岗位删除确认是 Modal.confirm 形态（onOk）', itemJudgedTasks.modal === true && itemJudgedWb.popconfirm === false,
+    JSON.stringify(itemJudgedTasks));
+  const ITEM_POPCONFIRM = 'e.jsx(O,{title:"删除该已投递岗位？",description:"d",onConfirm:()=>xt(p.id)})';
+  const ITEM_POPCONFIRM_TPL = 'e.jsx(O,{title:' + BT + '删除该${S}岗位？' + ',onConfirm:()=>y(p.id)})';
+  const ITEM_MODAL = 'H.confirm({title:' + BT + '删除岗位记录「x」？' + ',content:"c",onOk:()=>{}})';
+  const ITEM_ESCAPED = 'modal_default.confirm({title:' + BT + '\\u5220\\u9664\\u5C97\\u4F4D\\u8BB0\\u5F55\\u300Cx\\u300D' + ',onOk:()=>{}})';
+  const ITEM_MULTILINE = 'modal_default.confirm({\n        title: ' + BT + '删除岗位记录「x」？' + ',\n        onOk: () => {}\n      })';
+  const itemForms = [['压缩', ITEM_POPCONFIRM, ITEM_MODAL], ['模板串', ITEM_POPCONFIRM_TPL, ITEM_ESCAPED], ['多行', ITEM_POPCONFIRM_TPL, ITEM_MULTILINE]];
+  for (const [label, oldS, newS] of itemForms) {
+    ok('A10 岗位判据对旧版样本判为 Popconfirm（反例·' + label + '形态）', judgeDeleteItem(oldS).popconfirm === true);
+    ok('A10 岗位判据对新版样本判为 Modal.confirm（正例·' + label + '形态）', judgeDeleteItem(newS).modal === true && judgeDeleteItem(newS).popconfirm === false);
+  }
+  ok('A10 岗位判据不把旧版误判为新版', itemForms.every(([, o]) => !judgeDeleteItem(o).modal));
+
   // 可选：核对本机已安装产物（存在时）。只在本机安装了 BossClaw 时运行，不影响 CI。
   const installedAsar = process.env.BOSSCLAW_INSTALLED_ASAR
     || (process.platform === 'win32' && process.env.LOCALAPPDATA
@@ -393,6 +493,13 @@ app.whenReady().then(async () => {
       const installedDirJudged = judgeDirectionsDelete(installedDirCode);
       ok('A10 本机已安装产物的方向删除确认是 Modal.confirm 形态', installedDirJudged.found && installedDirJudged.modal && !installedDirJudged.popconfirm,
         `已安装产物仍是旧版时本项失败 —— 实际：${JSON.stringify(installedDirJudged)}  ${installedAsar}`);
+      const wbEntry = entries.find((e) => /^Workbench-.*\.js$/.test(e.split(/[\\/]+/).pop() || ''));
+      const installedItemJudged = judgeDeleteItem(installedCode);
+      const installedWbCode = wbEntry ? asar.extractFile(installedAsar, wbEntry.replace(/^[\\/]+/, '')).toString('utf8') : '';
+      const installedWbItemJudged = judgeDeleteItem(installedWbCode);
+      ok('A10 本机已安装产物的岗位删除确认是 Modal.confirm 形态（Tasks 与 Workbench 双侧）',
+        installedItemJudged.found && installedItemJudged.modal && !installedWbItemJudged.popconfirm && installedWbItemJudged.modal,
+        `已安装产物仍是旧版时本项失败 —— Tasks：${JSON.stringify(installedItemJudged)} Workbench：${JSON.stringify(installedWbItemJudged)}  ${installedAsar}`);
     } catch (e) {
       ok('A10 读取本机已安装产物', false, String((e && e.message) || e));
     }

@@ -8,7 +8,7 @@
  * 右栏子模块：内置浏览器（BrowserView 多平台标签 webview，含 BOSS 等平台登录态与岗位详情页）
  */
 import { useEffect, useRef, useState, useMemo, useCallback, memo } from 'react';
-import { Button, Card, Empty, Progress, Tag, Typography, message, Segmented, Tooltip, Space, Select, Alert, Modal, Popconfirm } from 'antd';
+import { Button, Card, Empty, Progress, Tag, Typography, message, Segmented, Tooltip, Space, Select, Alert, Modal } from 'antd';
 import {
   CheckOutlined, ReloadOutlined, EyeOutlined, SearchOutlined,
   StopOutlined, UndoOutlined, ThunderboltOutlined,
@@ -845,25 +845,37 @@ export default function Workbench() {
     if (useAppStore.getState().autoAssist) requestRunNext();
   };
 
-  // ===== 终态岗位删除（终态清理）=====
-  // sent / failed / skipped / ignored 都是终态：重试/忽略/跳过对它们无意义，此前只有 sent 有出口，
-  // 其余状态只能靠「显示已忽略/跳过」查看、无法清理，长期累积。
+  // ===== 可删岗位删除（2026-12-07 口径扩展：待确认也纳入）=====
+  // 删除口径（用户确认）：只有「确认过」的岗位（approved / approved_queue，出口是「撤回」）不可删；
+  // 其余（待确认 pending / 已投递 sent / 失败 failed / 已跳过 skipped / 已忽略 ignored）随时可删。
   // 删除仅移除本地岗位记录：不影响已发出的消息，也不影响平台上的真实投递；
   // 相关计数随 pending 一起重算（数据源只有 pending 一处）。
-  const DELETABLE_STATUSES = ['sent', 'failed', 'skipped', 'ignored'];
+  const DELETABLE_STATUSES = ['pending', 'sent', 'failed', 'skipped', 'ignored'];
   const onDeleteTerminal = (id: string) => {
     const item = useDataStore.getState().pending.find((p) => p.id === id);
     if (!item) return;
-    if (!DELETABLE_STATUSES.includes(item.status)) { message.warning('仅终态岗位（已投递 / 失败 / 已忽略 / 已跳过）支持删除'); return; }
-    removePending(id);
-    // 防御：极端情况下引擎仍指向该卡（如刚投递完成即被删除），一并释放，避免残留 activeId 指向已删数据
-    if (id === activeId) {
-      setActiveId(null);
-      setApplyStage(null);
-    }
-    addLog('warn', `已删除岗位记录（${STATUS_TAG[item.status]?.label || item.status}）：${cleanTitle(item.job?.title, item.job?.salary)}`);
-    message.success('已删除该岗位记录');
-    recomputeStats();
+    if (!DELETABLE_STATUSES.includes(item.status)) { message.warning('已确认入队（待投递 / 投递中）的岗位不可删除，可先「撤回」再删'); return; }
+    // 用 Modal.confirm 而非 Popconfirm（2026-12-07）：Popconfirm 走 rc-trigger 弹层定位，系统开启
+    // 「减少动画」时确认框停在屏幕外（同「删除任务」按钮根因，见弹层错位任务档案）——
+    // 用户点删除毫无反馈，表现为「投递失败的岗位删不了」。
+    Modal.confirm({
+      title: `删除岗位记录「${cleanTitle(item.job?.title, item.job?.salary)}」？`,
+      content: `仅删除本地记录（${STATUS_TAG[item.status]?.label || item.status}），不影响已发出的消息与平台上的实际投递；删除后相关计数同步减少。`,
+      okText: '确认删除',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      onOk: () => {
+        removePending(id);
+        // 防御：极端情况下引擎仍指向该卡（如刚投递完成即被删除），一并释放，避免残留 activeId 指向已删数据
+        if (id === activeId) {
+          setActiveId(null);
+          setApplyStage(null);
+        }
+        addLog('warn', `已删除岗位记录（${STATUS_TAG[item.status]?.label || item.status}）：${cleanTitle(item.job?.title, item.job?.salary)}`);
+        message.success('已删除该岗位记录');
+        recomputeStats();
+      },
+    });
   };
 
   const onClearDelivered = () => {
@@ -3209,19 +3221,12 @@ export default function Workbench() {
                   });
                   st.setRoute('mockInterview');
                 };
-                // 终态岗位统一删除入口（已投递 / 失败 / 已忽略 / 已跳过）：这些状态没有其他出口，
-                // 不给删除就只能永久堆积在「已投递」标签或「显示已忽略/跳过」里。
+                // 可删岗位统一删除入口（待确认 / 已投递 / 失败 / 已忽略 / 已跳过）：
+                // 确认走 onDeleteTerminal 内的 Modal.confirm（不用 Popconfirm——弹层屏外根因见该函数注释）。
                 const deleteTerminalButton = (statusLabel: string) => (
-                  <Popconfirm
-                    title={`删除该${statusLabel}岗位？`}
-                    description="仅删除本地岗位记录，不影响已发出的消息与平台上的实际投递；删除后相关计数同步减少。"
-                    okText="确认删除"
-                    cancelText="取消"
-                    okButtonProps={{ danger: true }}
-                    onConfirm={() => onDeleteTerminal(p.id)}
-                  >
-                    <Button size="small" danger icon={<DeleteOutlined />}>删除</Button>
-                  </Popconfirm>
+                  <Tooltip title={`删除该${statusLabel}岗位记录（仅删本地记录）`}>
+                    <Button size="small" danger icon={<DeleteOutlined />} onClick={() => onDeleteTerminal(p.id)}>删除</Button>
+                  </Tooltip>
                 );
                 return (
                   <div key={p.id} className={'job-card ' + jobCardStatus(p) + (p.id === activeId ? ' is-active' : '')}>
@@ -3362,6 +3367,8 @@ export default function Workbench() {
                             <Tooltip title={JOB_ACTION_TIPS.openInApp}><Button size="small" icon={<EyeOutlined />} onClick={() => p.job?.url && webviewApi.current?.openInNewTab(p.job.url, p.job?.title)}>打开</Button></Tooltip>
                             <Tooltip title={JOB_ACTION_TIPS.mockInterview}><Button size="small" onClick={openMockInterview}>面试</Button></Tooltip>
                             <Tooltip title={JOB_ACTION_TIPS.ignore}><Button size="small" onClick={() => onIgnore(p.id)}>忽略</Button></Tooltip>
+                            {/* 待确认未进投递流程：按删除口径可随时删（确认走 Modal.confirm） */}
+                            {deleteTerminalButton('待确认')}
                           </div>
                         </>
                       ) : p.status === 'approved_queue' || p.status === 'approved' ? (

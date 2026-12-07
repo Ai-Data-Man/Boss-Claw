@@ -377,6 +377,17 @@ export function camoufoxEnabled(config: { camoufox?: { enabled?: boolean } } | u
   return Boolean(config?.camoufox?.enabled);
 }
 
+/**
+ * 判断引擎不可用消息是否属于**永久性**条件（重启无法解决）：
+ * 未检测到 Python / 内核未就绪未下载 / 依赖安装中。这类失败重试 3 轮只会白等 24s+
+ * 并报误导性的「多次重启失败」（2026-12-07 实测：内核从未下载的机器上自动沟通必走此路径）。
+ * 与之相对：无消息的传输层错误是瞬态的，仍交给自愈重启。
+ */
+export function isPermanentCamoufoxFailure(message?: string | null): boolean {
+  const m = String(message || '');
+  return /未检测到\s*Python|隐身引擎未就绪|暂未下载|未安装|安装中/.test(m);
+}
+
 /** 检查 Camoufox 搜索结果的错误码是否属于「立即停止」级风控（P11：36/32/35 统一停止交人工） */
 export function isCamoufoxStopCode(code: number | null | undefined): boolean {
   return code === 36 || code === 32 || code === 35;

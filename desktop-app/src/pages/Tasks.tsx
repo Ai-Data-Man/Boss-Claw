@@ -7,7 +7,7 @@
  * - 岗位详情预览（选中岗位的目标 HR/附件/打招呼语编辑等，视文件内实现）
  */
 import { useMemo, useState } from 'react';
-import { Button, Card, Checkbox, Modal, Popconfirm, Progress, Segmented, Space, Tag, Tooltip, Typography, message } from 'antd';
+import { Button, Card, Checkbox, Modal, Progress, Segmented, Space, Tag, Tooltip, Typography, message } from 'antd';
 import {
   ReloadOutlined,
   EyeOutlined,
@@ -213,30 +213,47 @@ export default function Tasks() {
 
   // ===== 终态岗位删除（终态清理）=====
   // sent / failed / skipped / ignored 都是终态：重试/忽略/跳过对它们无意义或无入口，
-  // 此前只有「已投递」能删除，失败与已忽略/已跳过只能永久留存。
+  // 删除口径（2026-12-07 用户确认）：只有「确认过」的岗位（待投递 approved / 投递中 approved_queue，
+  // 它们的出口是「撤回」）不可删；其余（待确认/已投递/失败/已跳过/已忽略）随时可单删或批删。
   // 删除仅移除本地记录，不影响已发出的招呼语与平台上的真实投递。
-  const DELETABLE_STATUSES = ['sent', 'failed', 'skipped', 'ignored'];
+  const DELETABLE_STATUSES = ['pending', 'sent', 'failed', 'skipped', 'ignored'];
   const onDeleteItem = (p: PendingItem) => {
-    if (!DELETABLE_STATUSES.includes(p.status)) { message.warning('仅终态岗位（已投递 / 失败 / 已忽略 / 已跳过）支持删除'); return; }
-    removePending(p.id);
-    addLog('warn', `已删除岗位记录（${STATUS_COLOR[p.status]?.label || p.status}）：${cleanTitle(p.job?.title, p.job?.salary)}${p.job?.company ? ` @ ${p.job.company}` : ''}`);
-    message.success('已删除该岗位记录');
-    recomputeStats();
+    if (!DELETABLE_STATUSES.includes(p.status)) { message.warning('已确认入队（待投递 / 投递中）的岗位不可删除，可先「撤回」再删'); return; }
+    // 用 Modal.confirm 而非 Popconfirm（2026-12-07）：Popconfirm 走 rc-trigger 弹层定位，系统开启
+    // 「减少动画」时确认框停在屏幕外（同「删除任务」按钮的根因，见弹层错位任务档案）——
+    // 用户点删除毫无反馈，表现为「投递失败的岗位删不了」。
+    Modal.confirm({
+      title: `删除岗位记录「${cleanTitle(p.job?.title, p.job?.salary)}」？`,
+      content: `仅删除本地记录（${STATUS_COLOR[p.status]?.label || p.status}），不影响已发出的招呼语与平台上的实际投递；删除后相关计数同步减少。`,
+      okText: '确认删除',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      onOk: () => {
+        removePending(p.id);
+        addLog('warn', `已删除岗位记录（${STATUS_COLOR[p.status]?.label || p.status}）：${cleanTitle(p.job?.title, p.job?.salary)}${p.job?.company ? ` @ ${p.job.company}` : ''}`);
+        message.success('已删除该岗位记录');
+        recomputeStats();
+      },
+    });
   };
 
-  const onClearSent = () => {
-    const sentItems = pending.filter((p) => p.status === 'sent');
-    if (!sentItems.length) { message.info('暂无已投递岗位'); return; }
+  // 批量清理：推广到所有可删状态筛选（原来仅「已投递」）；approved/approved_queue 筛选下不显示。
+  // 「已忽略」筛选的口径与 counts.ignored 一致（含已跳过），清理时两种状态一并清。
+  const onClearFilter = () => {
+    const statusLabel = STATUS_COLOR[filter]?.label || filter;
+    const statusSet = filter === 'ignored' ? ['ignored', 'skipped'] : [filter];
+    const items = pending.filter((p) => statusSet.includes(p.status) && DELETABLE_STATUSES.includes(p.status));
+    if (!items.length) { message.info(`暂无「${statusLabel}」岗位`); return; }
     Modal.confirm({
-      title: `清理全部「已投递」岗位（${sentItems.length} 个）？`,
-      content: '仅删除本地岗位记录，不影响已发出的招呼语与平台上的实际投递；删除后「已投递」计数同步减少，且不可恢复。',
+      title: `清理全部「${statusLabel}」岗位（${items.length} 个）？`,
+      content: '仅删除本地岗位记录，不影响已发出的招呼语与平台上的实际投递；删除后相关计数同步减少，且不可恢复。',
       okText: '确认清理',
       okButtonProps: { danger: true },
       cancelText: '取消',
       onOk: () => {
-        removePendingMany(sentItems.map((p) => p.id));
-        addLog('warn', `已清理 ${sentItems.length} 个已投递岗位记录`);
-        message.success(`已清理 ${sentItems.length} 个已投递岗位`);
+        removePendingMany(items.map((p) => p.id));
+        addLog('warn', `已清理 ${items.length} 个「${statusLabel}」岗位记录`);
+        message.success(`已清理 ${items.length} 个「${statusLabel}」岗位`);
         recomputeStats();
       },
     });
@@ -458,14 +475,14 @@ export default function Tasks() {
         </div>
       </Card>
 
-      {/* 已投递筛选下的批量清理入口：独立一行，避免第 4 个按钮挤压上方筛选工具栏 */}
-      {filter === 'sent' && (
+      {/* 可删状态筛选下的批量清理入口（原仅「已投递」，2026-12-07 推广）：独立一行，避免第 4 个按钮挤压上方筛选工具栏 */}
+      {DELETABLE_STATUSES.includes(filter) && (
         <div className="delivered-cleanup-bar">
           <span className="delivered-cleanup-bar__text">
-            共 {counts.sent} 个已投递岗位记录；可逐条删除，也可一次清理全部。
+            共 {counts[filter as keyof typeof counts] ?? 0} 个「{STATUS_COLOR[filter]?.label || filter}」岗位记录；可逐条删除，也可一次清理全部。
           </span>
-          <Button size="small" danger type="text" icon={<DeleteOutlined />} onClick={onClearSent} disabled={!counts.sent}>
-            清理已投递
+          <Button size="small" danger type="text" icon={<DeleteOutlined />} onClick={onClearFilter} disabled={!(counts[filter as keyof typeof counts] ?? 0)}>
+            清理{STATUS_COLOR[filter]?.label || filter}
           </Button>
         </div>
       )}
@@ -752,35 +769,13 @@ export default function Tasks() {
                       </Button>
                     </Tooltip>
                   )}
-                  {/* 已投递为终态：其余动作均禁用，只保留「删除」，作为终态记录的唯一出口 */}
-                  {p.status === 'sent' && (
-                    <Popconfirm
-                      title="删除该已投递岗位？"
-                      description="仅删除本地记录，不影响已发出的招呼语与平台上的实际投递；删除后「已投递」计数同步减少。"
-                      okText="确认删除"
-                      cancelText="取消"
-                      okButtonProps={{ danger: true }}
-                      onConfirm={() => onDeleteItem(p)}
-                    >
-                      <Button size="small" danger className="task-ghost-btn" icon={<DeleteOutlined />}>
-                        删除
-                      </Button>
-                    </Popconfirm>
-                  )}
-                  {/* 失败 / 已忽略 / 已跳过：重试之外再给删除出口，避免长期堆积（与工作台同口径） */}
-                  {['failed', 'skipped', 'ignored'].includes(p.status) && (
-                    <Popconfirm
-                      title="删除该岗位记录？"
-                      description="仅删除本地记录，不影响平台上的实际投递；删除后相关计数同步减少。"
-                      okText="确认删除"
-                      cancelText="取消"
-                      okButtonProps={{ danger: true }}
-                      onConfirm={() => onDeleteItem(p)}
-                    >
-                      <Button size="small" danger className="task-ghost-btn" icon={<DeleteOutlined />}>
-                        删除
-                      </Button>
-                    </Popconfirm>
+                  {/* 可删状态（待确认/已投递/失败/已跳过/已忽略）统一删除出口：确认走 onDeleteItem 内的
+                      Modal.confirm（不用 Popconfirm——弹层屏外根因见该函数注释）；
+                      已确认入队（待投递/投递中）不可删，出口是「撤回」。 */}
+                  {DELETABLE_STATUSES.includes(p.status) && (
+                    <Button size="small" danger className="task-ghost-btn" icon={<DeleteOutlined />} onClick={() => onDeleteItem(p)}>
+                      删除
+                    </Button>
                   )}
                 </div>
                 <div className="task-actions-right">
