@@ -349,6 +349,8 @@ export default function Settings({ isVisible = true }: { isVisible?: boolean }) 
   const [cloakBinaryInfo, setCloakBinaryInfo] = useState<any>(null);
   const [cloakReady, setCloakReady] = useState(false);
   const [cloakBinaryLoading, setCloakBinaryLoading] = useState(false);
+  // 隐身状态轮询节拍（5s 一拍，每 6 拍刷一次隐身引擎/平台行状态；见下方轮询注释）
+  const cfxPollTick = useRef(0);
 
   // 当前引擎是否就绪（用于 Card 角标）：webview 始终可用；cloak 看 cloakReady；camoufox 看 cfx.ready
   const engineReady = config.engineMode === 'webview' || (config.engineMode === 'cloak' ? cloakReady : (cfx?.ready ?? false));
@@ -369,6 +371,13 @@ export default function Settings({ isVisible = true }: { isVisible?: boolean }) 
       // P5-08：页面隐藏（切到其它页 / 应用最小化）时跳过轮询，避免后台持续打 IPC
       if (!visibleRef.current || document.hidden) return;
       refreshWebviewStatus();
+      // 隐身状态自愈（2026-12-07，每 6 拍 ≈30s）：Camoufox 模式下静默刷新引擎总态 + 平台行，
+      // 修「挂载时刻桥未热身 → 未就绪被钉死」；webview 登录态每拍都刷、隐身态 30s 一轮
+      // （每轮 4 次 camoufoxStatus 会各起一个 python 探测子进程，节流避免后台空转）。
+      cfxPollTick.current += 1;
+      if (cfxPollTick.current % 6 === 0 && useSettingsStore.getState().config.engineMode === 'camoufox') {
+        refreshCamoufox(true);
+      }
     }, 5000);
     return () => clearInterval(wvTimer);
   }, []);
@@ -400,10 +409,14 @@ export default function Settings({ isVisible = true }: { isVisible?: boolean }) 
 
   const refreshCamoufox = async (silent = false) => {
     if (!silent) setCfxLoading(true);
-    // M-37：探测失败必须复位 loading（原实现无 catch，失败后按钮永久转圈）
+    // M-37：探测失败必须复位 loading（失败后按钮永久转圈）
     try {
       const s = await camoufoxStatus();
       setCfx(s);
+      // 连带刷新「招聘平台」各行的隐身登录态（2026-12-07）：平台行原只在挂载时探测，
+      // 桥热身期打开设置会把「未就绪」钉死在页面上（设置页首进常驻不重挂载），
+      // 连「检测状态」按钮也刷不到它们——内核装好/扫码完成后界面仍显示未就绪。
+      refreshAllPlatformStatus();
       // 依赖首次安装中不算「不可用」，不自动关闭引擎开关。
       // 仅在「引擎模式已不是 Camoufox」时清理陈旧开关；Camoufox 模式下探活失败也保留用户选择，
       // 由采集入口给出「引擎未就绪」的真实原因，避免静默回退内置浏览器（用户会误以为隐身采集生效）。
@@ -1239,14 +1252,18 @@ export default function Settings({ isVisible = true }: { isVisible?: boolean }) 
                           {pri}
                         </Tag>
                       </span>
-                      <Button
-                        size="small"
-                        icon={<QrcodeOutlined />}
-                        disabled={wvLoggedIn}
-                        onClick={() => onPlatformLogin(p)}
-                      >
-                        {wvLoggedIn ? '已登录' : '扫码登录'}
-                      </Button>
+                      {/* 双通道登录入口（2026-12-07 加提示区分）：本按钮=内置浏览器（工作台投递通道），
+                          Camoufox 隐身通道用旁边的「隐身扫码登录」——两套 Cookie 独立存储，互不相通 */}
+                      <Tooltip title="在内置浏览器中打开登录页（工作台 / 投递通道使用；Camoufox 隐身采集/自动沟通请用旁边的「隐身扫码登录」，两套登录态独立）">
+                        <Button
+                          size="small"
+                          icon={<QrcodeOutlined />}
+                          disabled={wvLoggedIn}
+                          onClick={() => onPlatformLogin(p)}
+                        >
+                          {wvLoggedIn ? '已登录' : '扫码登录'}
+                        </Button>
+                      </Tooltip>
                       <Button
                         size="small"
                         danger

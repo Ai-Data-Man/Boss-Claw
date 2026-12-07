@@ -290,7 +290,7 @@ const api = {
 
   // ===== Camoufox 隐身引擎（可选，Python 桥）=====
   // 状态检测（探测 python + camoufox 包 + 桥运行态）；ready=true 表示可搜索/发送
-  camoufoxStatus: () => ipcRenderer.invoke('jc:camoufox-status'),
+  camoufoxStatus: (platform) => ipcRenderer.invoke('jc:camoufox-status', platform),
   // 调用 Camoufox 桥：action ∈ search/send/login/logout/clear，payload 透传
   camoufoxCall: (action, payload) => ipcRenderer.invoke('jc:camoufox-call', action, payload),
   // 停止 Camoufox 桥（设置页用）
