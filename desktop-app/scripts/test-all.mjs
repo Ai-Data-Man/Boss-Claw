@@ -49,6 +49,10 @@ const SUITES = [
   // 2026-12-07：重启鬼卡片收口 —— 应用退出后 running/queued 卡片永久挂「采集中」；
   // 判据 updatedAt < 会话起点（活跃卡不误杀）
   'ghost-task-runs-regression.mjs',
+  // 2026-12-08：远程岗位采集支持 —— 三平台无远程筛选维度，远程=城市维度取值（关键词前缀召回 +
+  // 入库语义闸）。守住「默认关闭不变量」（与改码前基线逐项相等，夹具 fixtures/remote-jobs-baseline.json）
+  // 与远程语义判定（远程办公 vs 远程面试陷阱）/ 硬约束豁免
+  'remote-jobs-regression.mjs',
   // issue #15：模型服务商预设与「切换服务商」必须逐字段一致（否则表现为「选不了其他模型」）
   'settings-provider-regression.mjs',
   // 2026-12-05：自签名网关修复 —— SSE 聚合 / 占位判定 / caPem 四层接线 / 本地自签 TLS 实测

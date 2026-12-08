@@ -8,6 +8,7 @@
 //   salary    -> 薪资区间（可选，见 SALARY_CODES）
 import type { AppConfig, DirectionPlan } from './types';
 import { selectedDirectionItems } from './directions';
+import { isRemoteLocation, normalizeRemoteLocation, remoteSearchKeyword } from './remoteJobs';
 
 // 搜索列表页基地址
 export const BASE_JOBS_URL = 'https://www.zhipin.com/web/geek/jobs';
@@ -309,6 +310,8 @@ export interface SearchQueueItem {
 export const RANDOM_COLLECT_LABEL = '随机岗位推荐';
 
 // 由「已确认投递方向 × 城市 × 求职类型」生成去重后的搜索 URL 队列，供工作台搜索采集使用
+// 「远程」是城市维度的特殊取值（见 remoteJobs.ts）：平台无远程筛选维度，远程只能靠
+// 关键词前缀召回 + 城市取全国。不填「远程」时本函数输出与改动前逐项相同（默认关闭不变量）。
 export function buildSearchQueue(directionPlan: DirectionPlan | null, config: AppConfig): SearchQueueItem[] {
   const locations = config.targetLocations?.filter(Boolean).length ? config.targetLocations : ['全国'];
   const employmentTypes = config.employmentTypes?.filter(Boolean).length ? config.employmentTypes : ['不限'];
@@ -325,6 +328,9 @@ export function buildSearchQueue(directionPlan: DirectionPlan | null, config: Ap
   // 此时「投递方向」只提供关键词，故不再参与遍历（各方向会生成同一 URL，被 seen 天然去重）。
   if (config.collectWithoutKeyword) {
     for (const location of locations) {
+      // 远程依赖关键词召回（平台无远程筛选维度）：无关键字模式下无法表达，跳过而非
+      // 静默退化成「全国无关键词推荐」（那会召回一堆坐班岗、污染远程语义）
+      if (isRemoteLocation(location)) continue;
       for (const employmentType of employmentTypes) {
         const url = buildJobSearchUrl({ city: location, jobType: employmentType, experience, degree, scale });
         if (seen.has(url)) continue;
@@ -351,15 +357,26 @@ export function buildSearchQueue(directionPlan: DirectionPlan | null, config: Ap
   // 城市优先遍历：完成当前城市全部关键词后再切下一城（对齐 AI-BossJob 的「多城市轮询」语义）
   for (const direction of directions) {
     for (const location of locations) {
+      // 远程组合：城市取「全国」（远程岗注册地遍布全国），关键词加「远程」前缀
+      const remote = isRemoteLocation(location);
+      const cityForUrl = remote ? '全国' : location;
+      const locationLabel = normalizeRemoteLocation(location);
       for (const keyword of direction.keywords) {
         for (const employmentType of employmentTypes) {
-          const url = buildJobSearchUrl({ keyword, city: location, jobType: employmentType, experience, degree, scale });
+          const url = buildJobSearchUrl({
+            keyword: remote ? remoteSearchKeyword(keyword) : keyword,
+            city: cityForUrl,
+            jobType: employmentType,
+            experience,
+            degree,
+            scale,
+          });
           if (seen.has(url)) continue;
           seen.add(url);
           queue.push({
             url,
             keyword,
-            location,
+            location: locationLabel,
             employmentType,
             experience: experience.join(','),
             degree: degree.join(','),

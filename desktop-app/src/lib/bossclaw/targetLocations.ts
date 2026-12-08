@@ -11,7 +11,11 @@
 //     空 / 不限 / 全部 / 不限制 / 所有 / 全国 均视为「未指定城市」（不参与硬约束判定，也不拼进 URL）。
 //   · 「全国」不写入配置：目标城市留空时由采集队列自行回退「全国」（见 searchUrl.ts buildSearchQueue），
 //     避免把「全国」当成一个真实城市名，导致硬约束要求岗位 location 含「全国」而把全部岗位拦掉。
+//   · 「远程」是城市维度的**合法取值**（2026-12-08，见 remoteJobs.ts）：平台无远程筛选维度，
+//     远程靠关键词召回 + 入库语义判定。「远程办公/远程岗」等写法归一为规范的「远程」，
+//     保证队列项、任务卡、断点键、硬约束入口处处同一形态。
 import type { Profile } from './types';
+import { normalizeRemoteLocation } from './remoteJobs';
 
 /** 「未指定城市」的同义值（与 filters.py NO_FILTER_WORDS / platformUrls.isNoFilter 同口径） */
 export const NO_CITY_WORDS = ['', '不限', '全部', '不限制', '所有', '全国'];
@@ -35,7 +39,8 @@ export function normalizeTargetLocations(value: unknown, limit = TARGET_LOCATION
     : String(value).split(/[,，、;；]/);
   const out: string[] = [];
   for (const item of raw) {
-    const v = String(item ?? '').trim();
+    // 远程写法归一（远程办公/远程岗 → 远程），其余原样；非远程取值不受影响
+    const v = normalizeRemoteLocation(String(item ?? '').trim());
     if (!v || isNoCityFilter(v) || out.includes(v)) continue;
     out.push(v);
     if (out.length >= limit) break;

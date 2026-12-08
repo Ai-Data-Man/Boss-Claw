@@ -16,6 +16,7 @@ import { isLocationExcluded } from './locationFilter';
 import { detectInterviewMode } from './interviewMode';
 import { checkJobExpiry, isExpiryFilterEnabled, PLATFORM_EXPIRY_DEFAULT } from './jobExpiry';
 import { decodeSalaryDigits } from './jobDisplay';
+import { isRemoteLocation, isRemoteWork } from './remoteJobs';
 import {
   detectWorkSchedule,
   monthlyWorkDaysOf,
@@ -548,13 +549,21 @@ function collectHardBlocksFromCtx(ctx: LocalMatchContext): string[] {
     // 3. 猎头岗位
     () => (config.excludeHeadhunters && job.isHeadhunter ? '岗位为猎头代招，已按「排除猎头」设置拦截' : null),
     // 4. 目标城市不符（画像硬约束 locations 非空且可判定）
+    //    远程豁免（2026-12-08）：目标城市含「远程」取值时，**远程办公岗**不受城市拦截——
+    //    其 job.location 是公司注册地（平台无远程维度，见 remoteJobs.ts），必不在目标城市里，
+    //    不豁免则远程岗全被误杀。只豁免「远程办公岗」（isRemoteWork），非远程的外地坐班岗照拦。
     () => {
       if (!ctx.targetLocations.length || !isLocationDecidable(job.location)) return null;
       const locText = String(job.location || '');
-      const hit = ctx.targetLocations.some((city) => city && locText.includes(city));
-      return hit
-        ? null
-        : `岗位地点「${locText.trim()}」不在目标城市（${ctx.targetLocations.slice(0, 4).join('、')}）`;
+      const hit = ctx.targetLocations.some((city) => city && !isRemoteLocation(city) && locText.includes(city));
+      if (hit) return null;
+      if (
+        ctx.targetLocations.some((city) => isRemoteLocation(city)) &&
+        isRemoteWork(job.title, job.cardText, job.description)
+      ) {
+        return null;
+      }
+      return `岗位地点「${locText.trim()}」不在目标城市（${ctx.targetLocations.filter((c) => !isRemoteLocation(c)).slice(0, 4).join('、')}）`;
     },
     // 5. 求职类型冲突（实习/全职，仅明确信号且冲突才拦）
     () => {
@@ -743,9 +752,18 @@ function computeDirectionScore(ctx: LocalMatchContext, evidence: string[]): numb
 function computeLocationScore(ctx: LocalMatchContext, evidence: string[]): number | null {
   if (isLocationDecidable(ctx.job.location) && ctx.targetLocations.length) {
     const locText = String(ctx.job.location || '');
-    const hit = ctx.targetLocations.some((city) => city && locText.includes(city));
+    const hit = ctx.targetLocations.some((city) => city && !isRemoteLocation(city) && locText.includes(city));
     if (hit) evidence.push(`地点命中：${locText.trim()} 在目标城市内`);
-    return hit ? 100 : 0;
+    if (hit) return 100;
+    // 远程豁免口径与硬约束第 4 条一致：目标含「远程」且岗位为远程办公岗 → 视为地点命中
+    if (
+      ctx.targetLocations.some((city) => isRemoteLocation(city)) &&
+      isRemoteWork(ctx.job.title, ctx.job.cardText, ctx.job.description)
+    ) {
+      evidence.push('地点命中：远程办公岗（注册地不影响）');
+      return 100;
+    }
+    return 0;
   }
   if (ctx.targetLocations.length) return 55; // 远程/未识别：中性
   return null;

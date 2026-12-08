@@ -1,0 +1,189 @@
+// remote-jobs-regression.mjs —— 远程岗位采集支持回归
+//
+// 为什么需要它（2026-12-08 平台实测）：
+//   BOSS/猎聘/智联三平台都**没有「远程」筛选维度**（BOSS 全量城市表 407 城 + 373 区级零远程节点），
+//   远程只能靠「关键词前缀召回 + 入库语义判定」。远程岗的 location 是公司注册地，
+//   不豁免就全被城市硬约束误杀；而「远程面试」（面试线上、实际坐班）会被「远程」关键词误召回。
+//
+//   本回归守住两组不变量：
+//   ① 默认关闭：目标城市不含「远程」时，队列/归一化/硬约束输出与**改码前基线逐项相等**
+//      （基线夹具 scripts/fixtures/remote-jobs-baseline.json 采自 commit 1a092b8 的真实模块输出）
+//   ② 远程开启：队列形态 / 语义闸正反例 / 硬约束豁免 / 无关键字边界 符合修复 spec A2–A7
+//
+// 用法：node scripts/remote-jobs-regression.mjs   （EXIT 0 = 全通过，1 = 有失败）
+import { build } from 'esbuild';
+import { mkdtempSync, rmSync, readFileSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const root = dirname(dirname(fileURLToPath(import.meta.url)));
+const temporary = mkdtempSync(join(tmpdir(), 'bossclaw-remote-'));
+
+let pass = 0;
+const fails = [];
+function ok(name, cond, detail = '') {
+  if (cond) { pass += 1; return; }
+  fails.push(name + (detail ? '  → ' + detail : ''));
+}
+
+try {
+  const outfile = join(temporary, 'remote.cjs');
+  await build({
+    stdin: {
+      contents: "export * from './src/lib/bossclaw/remoteJobs'; export * from './src/lib/bossclaw/searchUrl'; export * from './src/lib/bossclaw/platformUrls'; export * from './src/lib/bossclaw/jobMatch'; export * from './src/lib/bossclaw/targetLocations';",
+      loader: 'ts', resolveDir: root,
+    },
+    bundle: true, format: 'cjs', platform: 'node', outfile, logLevel: 'silent',
+    alias: { '@': join(root, 'src') }, tsconfig: join(root, 'tsconfig.json'),
+  });
+  const m = require(outfile);
+
+  // ===== 固定夹具（与基线采集脚本逐字一致）=====
+  const plan = {
+    version: 1, confirmed: true, updatedAt: 0, appliedAt: 0, profileSignature: '',
+    items: [
+      { id: 'd1', source: 'profile', custom: false, sourceName: '后端', name: '后端开发工程师', enabled: true, priority: 1, score: 80, reason: '', matchedSkills: [], gaps: [], keywords: ['后端开发工程师', 'Java开发'], updatedAt: 0 },
+      { id: 'd2', source: 'profile', custom: false, sourceName: '运维', name: '运维工程师', enabled: true, priority: 2, score: 75, reason: '', matchedSkills: [], gaps: [], keywords: ['运维工程师'], updatedAt: 0 },
+    ],
+  };
+  const cfgBase = { targetLocations: ['襄阳', '武汉'], employmentTypes: ['全职'], experiences: [], degrees: [], companyScale: '不限', salary: '不限' };
+  const cfgNoLoc = { ...cfgBase, targetLocations: [] };
+  const cfgNoKw = { ...cfgBase, collectWithoutKeyword: true };
+  const mk = (over) => ({ title: 'Java开发', company: 'X', location: '', salary: '15-20K', description: '', ...over });
+  const profile = (locations) => ({ facts: { skills: [] }, primaryDirections: [], secondaryDirections: [], searchKeywords: [], hardConstraints: { locations, employmentTypes: ['全职'] }, excludeDirections: [], summary: '' });
+
+  // ===== A1 默认关闭不变量：与改码前基线逐项相等 =====
+  const baselinePath = join(root, 'scripts', 'fixtures', 'remote-jobs-baseline.json');
+  const baseline = JSON.parse(readFileSync(baselinePath, 'utf8'));
+  const cur = {
+    boss: m.buildSearchQueue(plan, cfgBase),
+    bossNoLoc: m.buildSearchQueue(plan, cfgNoLoc),
+    bossNoKw: m.buildSearchQueue(plan, cfgNoKw),
+    liepin: m.buildPlatformSearchQueue('liepin', plan, cfgBase),
+    zhaopin: m.buildPlatformSearchQueue('zhaopin', plan, cfgBase),
+    job51: m.buildPlatformSearchQueue('job51', plan, cfgBase),
+    normalize: {
+      a: m.normalizeTargetLocations('襄阳,武汉'),
+      b: m.normalizeTargetLocations(['武汉', '襄阳', '武汉']),
+      c: m.normalizeTargetLocations('不限,全国,杭州'),
+      d: m.normalizeTargetLocations(''),
+    },
+    hard: {
+      inCity: m.collectHardBlocks(mk({ location: '襄阳·襄城区' }), profile(['襄阳']), {}),
+      outCity: m.collectHardBlocks(mk({ location: '宁波·鄞州区' }), profile(['襄阳']), {}),
+      undecidable: m.collectHardBlocks(mk({ location: '全国' }), profile(['襄阳']), {}),
+      empty: m.collectHardBlocks(mk({ location: '' }), profile(['襄阳']), {}),
+    },
+  };
+  for (const key of Object.keys(baseline)) {
+    ok(`A1 默认关闭不变量：${key} 与改码前基线逐项相等`, JSON.stringify(cur[key]) === JSON.stringify(baseline[key]));
+  }
+
+  // ===== A2 远程开启：队列形态 =====
+  const cfgRemote = { ...cfgBase, targetLocations: ['远程'] };
+  const cfgMixed = { ...cfgBase, targetLocations: ['襄阳', '远程'] };
+  const bossR = m.buildSearchQueue(plan, cfgRemote);
+  ok('A2 BOSS 远程队列项 location=远程', bossR.length > 0 && bossR.every((q) => q.location === '远程'), JSON.stringify(bossR.map((q) => q.location)));
+  ok('A2 BOSS 远程 URL 关键词带远程前缀且城市=全国码', bossR.every((q) => /query=[^&]*%E8%BF%9C%E7%A8%8B/.test(q.url) && /city=100010000/.test(q.url)), bossR[0] && bossR[0].url);
+  ok('A2 BOSS 远程队列项 keyword 保留原关键词（任务卡/断点键稳定）', bossR.every((q) => !/远程/.test(q.keyword)));
+  const bossM = m.buildSearchQueue(plan, cfgMixed);
+  const locsM = [...new Set(bossM.map((q) => q.location))];
+  ok('A2 BOSS 叠加模式：襄阳 + 远程 两种取值并存', locsM.includes('襄阳') && locsM.includes('远程'), JSON.stringify(locsM));
+  const xyItems = bossM.filter((q) => q.location === '襄阳');
+  ok('A2 BOSS 叠加模式：襄阳项不带远程前缀', xyItems.length > 0 && xyItems.every((q) => !/query=[^&]*%E8%BF%9C%E7%A8%8B/.test(q.url)));
+  for (const pf of ['liepin', 'zhaopin', 'job51']) {
+    const q = m.buildPlatformSearchQueue(pf, plan, cfgRemote);
+    ok(`A2 ${pf} 远程队列项 location=远程且关键词带前缀`, q.length > 0 && q.every((x) => x.location === '远程' && decodeURIComponent(x.url).includes('远程')), q[0] && q[0].url);
+    ok(`A2 ${pf} 远程 URL 不含具体城市参数（全国/无城市段）`, q.every((x) => !/[?&]jobArea=\d/.test(x.url) && !/jl\d+/.test(x.url)));
+  }
+
+  // ===== A3/A4 语义闸 =====
+  const yes = [
+    ['Java（远程办公）', ''],
+    ['高级Java工程师（远程）', ''],
+    ['java大数据开发（居家办公）', ''],
+    ['Java开发工程师', '工作方式：可远程，每周到岗一天'], // JD 才写远程
+    ['社群运营专员+全国远程+五险一金', ''],
+    ['java 架构师/专家 远程', ''],
+  ];
+  for (const [t, d] of yes) ok(`A3 语义闸正例放行：${t.slice(0, 16)}`, m.isRemoteWork(t, '', d) === true);
+  const no = [
+    ['Java开发-远程面试', ''],
+    ['Java开发（远程面试+面试简单）', ''],
+    ['java开发工程师（远程面试）', ''],
+    ['Java开发', '视频面试，线下面试也可'], // 仅面试语境
+    ['Java开发工程师', ''], // 无任何远程信号
+  ];
+  for (const [t, d] of no) ok(`A4 语义闸反例判非远程：${t.slice(0, 18)}`, m.isRemoteWork(t, '', d) === false);
+  ok('A3 办公信号 + 面试信号并存 → 仍判远程', m.isRemoteWork('Java（远程办公），远程面试', '', '') === true);
+  ok('A4 「远程面试」被「远程」关键词误召回的形态 → 判非远程', m.isRemoteWork('远程Java开发-远程面试', '', '') === false);
+
+  // ===== A5 硬约束豁免 =====
+  const pR = profile(['远程']);
+  const pM = profile(['襄阳', '远程']);
+  ok('A5 目标=[远程]：远程办公岗注册地宁波 → 不拦', m.collectHardBlocks(mk({ title: 'Java（远程办公）', location: '宁波·鄞州区' }), pR, {}).length === 0);
+  ok('A5 目标=[襄阳,远程]：远程办公岗注册地深圳 → 不拦', m.collectHardBlocks(mk({ title: 'Java（远程办公）', location: '深圳·南山区' }), pM, {}).length === 0);
+  ok('A5 目标=[襄阳,远程]：非远程外地坐班岗 → 仍拦', m.collectHardBlocks(mk({ location: '宁波·鄞州区' }), pM, {}).some((b) => /不在目标城市/.test(b)));
+  ok('A5 目标=[襄阳,远程]：「远程面试」陷阱岗 → 仍被城市约束拦（非远程办公）', m.collectHardBlocks(mk({ title: 'Java开发-远程面试', location: '上海·浦东新区' }), pM, {}).some((b) => /不在目标城市/.test(b)));
+  ok('A5 目标=[襄阳,远程]：拦截文案不含「远程」这个伪城市', !/（[^）]*远程[^）]*）/.test((m.collectHardBlocks(mk({ location: '宁波·鄞州区' }), pM, {}).find((b) => /不在目标城市/.test(b)) || '')));
+  ok('A5 目标=[襄阳]（无远程）：远程办公岗注册地宁波 → 照拦（默认关闭不变量）', m.collectHardBlocks(mk({ title: 'Java（远程办公）', location: '宁波·鄞州区' }), profile(['襄阳']), {}).some((b) => /不在目标城市/.test(b)));
+  const lm = m.computeLocalMatch(mk({ title: 'Java（远程办公）', location: '宁波·鄞州区' }), pR, {});
+  ok('A5 地点维度：目标=[远程] 远程办公岗 → 100 分 + 证据「远程办公岗」', lm.dimensions.location === 100 && lm.evidence.some((e) => /远程办公岗/.test(e)), JSON.stringify({ loc: lm.dimensions.location, ev: lm.evidence }));
+
+  // ===== A6 无关键字模式 =====
+  const noKwR = m.buildSearchQueue(plan, cfgNoKw);
+  ok('A6 无关键字模式：不含远程时输出与基线相等（已由 A1 bossNoKw 覆盖）', JSON.stringify(noKwR) === JSON.stringify(baseline.bossNoKw));
+  const noKwMixed = m.buildSearchQueue(plan, { ...cfgNoKw, targetLocations: ['襄阳', '远程', '武汉'] });
+  ok('A6 无关键字模式：远程取值被跳过，其余城市保留', noKwMixed.length === 2 && noKwMixed.every((q) => q.location !== '远程') && new Set(noKwMixed.map((q) => q.location)).size === 2, JSON.stringify(noKwMixed.map((q) => q.location)));
+  const noKwOnlyR = m.buildSearchQueue(plan, { ...cfgNoKw, targetLocations: ['远程'] });
+  ok('A6 无关键字模式：只有远程 → 队列为空（不退化成全国推荐）', noKwOnlyR.length === 0, JSON.stringify(noKwOnlyR));
+
+  // ===== A7 归一化 =====
+  ok('A7 「远程办公/远程岗」归一为「远程」并去重', JSON.stringify(m.normalizeTargetLocations('襄阳,远程办公,远程岗,远程')) === JSON.stringify(['襄阳', '远程']));
+  ok('A7 isRemoteLocation 容忍写法', m.isRemoteLocation('远程') && m.isRemoteLocation('远程办公') && m.isRemoteLocation(' 远程岗 ') && !m.isRemoteLocation('襄阳') && !m.isRemoteLocation('全国'));
+  ok('A7 remoteSearchKeyword 不重复加前缀', m.remoteSearchKeyword('远程java') === '远程java' && m.remoteSearchKeyword('java') === '远程java' && m.remoteSearchKeyword('居家办公') === '居家办公');
+
+  // ===== A8 源码守卫（接线不被悄悄拆掉）=====
+  const jobMatch = readFileSync(join(root, 'src', 'lib', 'bossclaw', 'jobMatch.ts'), 'utf8');
+  ok('A8 硬约束第 4 条接入远程豁免', /isRemoteWork\(job\.title, job\.cardText, job\.description\)/.test(jobMatch) && /isRemoteLocation\(city\)/.test(jobMatch));
+  const su = readFileSync(join(root, 'src', 'lib', 'bossclaw', 'searchUrl.ts'), 'utf8');
+  ok('A8 BOSS 队列构建接入远程（关键词前缀 + 全国城市）', /remoteSearchKeyword\(keyword\)/.test(su) && /remote \? '全国' : location/.test(su));
+  const pu = readFileSync(join(root, 'src', 'lib', 'bossclaw', 'platformUrls.ts'), 'utf8');
+  ok('A8 其余平台队列构建接入远程', /remoteSearchKeyword\(keyword\)/.test(pu) && /isRemoteLocation\(location\)/.test(pu));
+
+  // ===== 已安装产物核对（存在时）：远程关键词前缀逻辑在产物里可寻 =====
+  const installedAsar = process.env.BOSSCLAW_INSTALLED_ASAR
+    || (process.platform === 'win32' && process.env.LOCALAPPDATA
+      ? join(process.env.LOCALAPPDATA, 'Programs', 'BossClaw', 'resources', 'app.asar')
+      : null);
+  if (installedAsar && existsSync(installedAsar)) {
+    try {
+      const asar = require('@electron/asar');
+      const entries = asar.listPackage(installedAsar).map(String);
+      let hit = false;
+      for (const e of entries.filter((x) => /\.js$/.test(x))) {
+        try {
+          const text = asar.extractFile(installedAsar, e.replace(/^[\\/]+/, '')).toString('utf8');
+          // 数据锚点：证据文案「远程办公岗（注册地不影响）」为新代码独有
+          if (text.includes('远程办公岗（注册地不影响）')) { hit = true; break; }
+        } catch { /* skip */ }
+      }
+      ok('A8 本机已安装产物含远程支持', hit, `未命中说明新包未安装 —— ${installedAsar}`);
+    } catch (e) {
+      ok('A8 读取本机已安装产物', false, String((e && e.message) || e));
+    }
+  }
+} catch (e) {
+  ok('回归执行', false, String((e && e.stack) || e));
+} finally {
+  try { rmSync(temporary, { recursive: true, force: true }); } catch { /* ignore */ }
+}
+
+console.log(`[远程岗位回归] 通过 ${pass} 项，失败 ${fails.length} 项`);
+if (fails.length) {
+  for (const f of fails) console.error('  FAIL ' + f);
+  process.exit(1);
+}
