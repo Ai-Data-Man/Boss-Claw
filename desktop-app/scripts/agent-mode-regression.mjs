@@ -758,6 +758,9 @@ async function runUi() {
     loader: 'tsx', resolveDir: root,
   },
   bundle: true, format: 'iife', platform: 'browser', outfile: browserBundle, logLevel: 'silent',
+  // controlRuntime 的 DEV 自检读 import.meta.env.DEV：Vite 下会被静态替换，但这里是普通脚本打包，
+  // import.meta.env 为 undefined 会让 installControlRuntime 直接抛错、页面用例全挂 —— 按「生产构建」替换掉
+  define: { 'import.meta.env.DEV': 'false' },
   alias: { '@': join(root, 'src') }, tsconfig: join(root, 'tsconfig.json'),
 });
 const htmlPath = join(temporary, 'ui.html');
