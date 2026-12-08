@@ -4,14 +4,15 @@
  * - 页头状态栏（执行模式 / 隐身引擎就绪 / 风控冷却 三个 status-pill）
  * - 隐身引擎投递控制卡（开始批量沟通 / 停止 / 检测状态 + 待沟通/已沟通/失败指标 + 各平台登录态与扫码登录 autochat-platform-grid）
  * - 待沟通岗位队列卡（job-card 列表：平台/岗位/优先级/状态，招呼语可编辑，选中进行沟通；
- *   已沟通岗位默认收起，可展开查看并逐条删除，避免长期累积把待沟通岗位挤出可视区）
+ *   已沟通岗位默认收起，可展开查看；任意非在途岗位可逐条删除（在途=沟通中/投递锁占用），
+ *   避免长期累积把待沟通岗位挤出可视区）
  * - 沟通与附件设置卡（打招呼语非空红线、附件开关与水印、图片简历上传、AI 跟聊监听开关）
  * - 沟通信息卡（AI 跟聊引用：薪资期望/面试时间/到岗时间等人工填写）
  * - 防封号节奏限制卡（岗位间隔 / 每分动作 / 冷却 / 每日上限等 Rate Limit）
  */
 import { useEffect, useState, useMemo, useCallback, useRef, useLayoutEffect } from 'react';
 import {
-  Alert, Button, Card, Input, InputNumber, Popconfirm, Space, Switch, Tag, Tooltip, Typography, Upload, message, Progress,
+  Alert, Button, Card, Input, InputNumber, Modal, Space, Switch, Tag, Tooltip, Typography, Upload, message, Progress,
 } from 'antd';
 import {
   MessageOutlined, QrcodeOutlined,
@@ -41,6 +42,7 @@ import {
 // 活跃时段 / 批次休息默认值（唯一权威在 activityWindow.ts；此处仅作 UI 兜底，避免 `??` 处写字面量）
 import { DEFAULT_ACTIVE_HOURS, DEFAULT_BATCH_REST } from '@/lib/bossclaw/activityWindow';
 import { rerankPending } from '@/lib/bossclaw/priority';
+import { isDeliveryClaimed } from '@/lib/bossclaw/deliveryLock';
 import { cleanTitle, cleanSalary, formatMetaLine } from '@/lib/bossclaw/jobDisplay';
 import { getErrorMessage } from '@/lib/bossclaw/helpers';
 import { PLATFORM_META, PLATFORM_IDS, platformLabel, platformEnabled, sortedEnabledPlatforms, type JobPlatform } from '@/lib/bossclaw/platforms';
@@ -223,16 +225,37 @@ export default function AutoChat() {
   const sentCount = useMemo(() => pending.filter((p) => p.status === 'sent').length, [pending]);
   const failedCount = useMemo(() => pending.filter((p) => p.status === 'failed').length, [pending]);
 
-  // ===== 终态岗位删除（已沟通 / 失败）=====
-  // 自动沟通此前没有删除出口（工作台 / 任务进度均已支持），sent 会无限堆积；
-  // 失败记录同样会一直留在队列里。删除仅移除本地记录，不影响已发出的消息与平台上的实际投递。
-  const onDeleteTerminal = useCallback((p: PendingItem) => {
-    if (!['sent', 'failed'].includes(p.status)) { message.warning('仅「已沟通 / 失败」岗位支持删除'); return; }
-    removePending(p.id);
-    addLog('warn', `已删除岗位记录（${p.status === 'sent' ? '已沟通' : '失败'}）：${cleanTitle(p.job?.title, p.job?.salary)}${p.job?.company ? ` @ ${p.job.company}` : ''}`);
-    message.success('已删除该岗位记录');
-    recomputeStats();
-  }, [addLog, recomputeStats, removePending]);
+  // ===== 队列岗位删除（2026-12-08 扩展：全状态可删，仅「在途」拒删）=====
+  // 此前只有「已沟通 / 失败」两态渲染删除按钮，待沟通/已打开/待确认岗位没有删除出口；
+  // 且确认交互用 Popconfirm——系统「减少动画」下 rc-trigger 弹层停在屏幕外，点了毫无反馈
+  // （同任务删除 / 投递方向删除 / Tasks 与 Workbench 岗位删除的前四例根因，本页是第 5 例）。
+  // 现改为：非在途岗位全部可删，确认走居中 Modal.confirm。删除仅移除本地记录，
+  // 不影响已发出的消息与平台上的实际投递。
+  const onDeleteQueueItem = useCallback((p: PendingItem) => {
+    // 在途守卫 1：自动沟通引擎正在处理该岗位——删除后引擎收口会写一条已不存在的记录（状态与动作脱节）
+    if (p.id === activeChatId) {
+      message.warning('该岗位正在沟通中，请先停止批量沟通后再删除');
+      return;
+    }
+    // 在途守卫 2：工作台投递引擎持有该岗位的共享投递锁（deliveryLock，两引擎同口径）
+    if (isDeliveryClaimed(p.id, String(p.job?.platform || 'boss'))) {
+      message.warning('该岗位正在投递中，请先暂停投递引擎后再删除');
+      return;
+    }
+    Modal.confirm({
+      title: `删除岗位记录「${cleanTitle(p.job?.title, p.job?.salary)}」？`,
+      content: `仅删除本地记录（${STATUS_TAG[p.status]?.label || p.status}），不影响已发出的消息与平台上的实际投递；删除后相关计数同步减少。`,
+      okText: '确认删除',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      onOk: () => {
+        removePending(p.id);
+        addLog('warn', `已删除岗位记录（${STATUS_TAG[p.status]?.label || p.status}）：${cleanTitle(p.job?.title, p.job?.salary)}${p.job?.company ? ` @ ${p.job.company}` : ''}`);
+        message.success('已删除该岗位记录');
+        recomputeStats();
+      },
+    });
+  }, [activeChatId, addLog, recomputeStats, removePending]);
 
   // ===== 队列滚动展示：卡片撑满列高（底边与右列对齐），超出部分在容器内滚动 =====
   // 高度不再由 JS 量测卡片并按「固定 3 张」写死 max-height —— 那种做法一旦量到的卡片高度偏小
@@ -620,20 +643,16 @@ export default function AutoChat() {
                             <Button size="small" icon={<EyeOutlined />} onClick={() => p.job?.url && electronApi.external.open(p.job.url)} style={{ borderRadius: 6 }}>
                               打开岗位
                             </Button>
-                            {(p.status === 'sent' || p.status === 'failed') && (
-                              <Popconfirm
-                                title={`删除该${p.status === 'sent' ? '已沟通' : '失败'}岗位？`}
-                                description="仅删除本地记录，不影响已发出的消息与平台上的实际投递；删除后相关计数同步减少。"
-                                okText="确认删除"
-                                cancelText="取消"
-                                okButtonProps={{ danger: true }}
-                                onConfirm={() => onDeleteTerminal(p)}
-                              >
-                                <Button size="small" danger icon={<DeleteOutlined />} style={{ borderRadius: 6 }}>
-                                  删除
-                                </Button>
-                              </Popconfirm>
-                            )}
+                            {/* 全状态可删（在途守卫在 onDeleteQueueItem 内）；确认走 Modal.confirm，不用 Popconfirm */}
+                            <Button
+                              size="small"
+                              danger
+                              icon={<DeleteOutlined />}
+                              onClick={() => onDeleteQueueItem(p)}
+                              style={{ borderRadius: 6 }}
+                            >
+                              删除
+                            </Button>
                             {canChat && (
                               <Button
                                 size="small"

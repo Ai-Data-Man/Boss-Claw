@@ -69,6 +69,8 @@ export interface CamoufoxJob {
   welfare?: string[];
   /** 岗位发布时间（“今日更新 / N天前更新”等，BOSS 采集新鲜度排序与僵尸岗位过滤的数据源） */
   publishTime?: string;
+  /** HR 活跃度（如「3日内活跃」；BOSS 隐身采集由 card.json 的 activeTimeDesc 回填，供活跃度过滤） */
+  hrActive?: string;
   description: string;
   recruiterName: string;
   bossTitle: string;
@@ -281,9 +283,30 @@ export function camoufoxSearch(
   });
 }
 
-/** 隐身发送招呼语 */
-export function camoufoxSend(jobId: string, greeting: string, os?: string): Promise<CamoufoxSendResult> {
-  return camoufoxCall<CamoufoxSendResult>('send', { jobId, greeting, os: os || undefined });
+/** 隐身发送招呼语。
+ *  platform 缺省 boss（BOSS 只需 jobId）；非 BOSS 平台服务端走 platform_mods.deliver，
+ *  job 字典需带 url（Python base.deliver 无 url 直接拒绝）与展示字段，这里一并透传。 */
+export function camoufoxSend(
+  jobId: string,
+  greeting: string,
+  os?: string,
+  platform: string = 'boss',
+  job?: { url?: string; company?: string; recruiterName?: string; title?: string },
+): Promise<CamoufoxSendResult> {
+  return camoufoxCall<CamoufoxSendResult>('send', {
+    jobId,
+    greeting,
+    os: os || undefined,
+    platform,
+    ...(platform !== 'boss' && job
+      ? {
+        url: job.url || '',
+        company: job.company || '',
+        recruiterName: job.recruiterName || '',
+        jobTitle: job.title || '',
+      }
+      : {}),
+  });
 }
 
 export interface CamoufoxResumeImageInput {

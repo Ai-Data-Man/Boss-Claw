@@ -43,7 +43,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse, parse_qs, urlencode
+from urllib.parse import urlparse, parse_qs, urlencode, quote
 
 # ===== 平台公共基座（浏览器 / 人类化 / Cookie 按平台持久化）=====
 # BOSS 之外的平台（猎聘/智联/51Job）在 platforms/ 包内实现，复用本基座
@@ -114,6 +114,65 @@ def boss_api_params(query: str, city: str, page_num: int, filters: dict | None =
     params['scene'] = 1
     params['pageSize'] = 30
     return params
+
+
+# ============================================================
+# BOSS JD 补齐（2026-12-08）：joblist 无 JD 字段，逐岗调 card.json
+# ============================================================
+# 实测（2026-12-08，只读探针 tmp/probe-card-jd*.py）：
+#   · joblist.json 的 jobList 节点 47 个键里没有 jobDesc / postDescription /
+#     lastModifyTime / publishTime —— format_jobs 的 jobDesc 映射恒空，隐身采集的
+#     岗位 AI 分析只能按职位名判断（用户实测「岗位描述为空」反复出现在分析理由里）；
+#   · jobList 节点自带 securityId；GET /wapi/zpgeek/job/card.json?securityId=…
+#     → code 0，zpData.jobCard.postDescription 为完整 JD 正文，activeTimeDesc 为
+#     HR 活跃度；只传 encryptJobId 会 code 17 缺参数，detail.json 会 code 37（均弃用）。
+# 护栏（对齐渲染层 webview 侧「非 BOSS JD 补齐」三档设计，见 electron/preload/webview.cjs）：
+#   单轮总量上限 / 连续失败熔断 / 请求间隔；失败静默跳过，岗位照常入库（宁缺 JD 不丢岗位）。
+JD_FILL_MAX_PER_RUN = 300
+JD_FILL_FAIL_STREAK = 4
+JD_FILL_DESCRIPTION_MAX = 9000
+JD_FILL_GAP_SECONDS = 0.8
+
+
+def fill_boss_jd(page, raw_jobs):
+    """joblist 原始节点逐岗回填 jobDesc / hrActive（card.json 通道，页面会话内同源带 Cookie）。
+
+    原地写入 j['jobDesc'] / j['hrActive']，返回 (filled, attempted)。
+    单岗失败只计数不抛出 —— JD 是增强信息，绝不让它阻断采集主链路。
+    必须在 open_browser 的 with 块内调用（页面会话关闭后无法同源 fetch）。
+    """
+    filled = attempted = 0
+    streak = 0
+    for j in raw_jobs[:JD_FILL_MAX_PER_RUN]:
+        sec = str(j.get('securityId') or '').strip()
+        # 已有 JD（结构变更后 joblist 直接携带）或无 securityId（无法定位卡片）→ 跳过
+        if not sec or str(j.get('jobDesc') or '').strip():
+            continue
+        if streak >= JD_FILL_FAIL_STREAK:
+            log('⚠️', f'JD 补齐连续失败 {streak} 次，熔断停止（余下岗位按无 JD 入库）')
+            break
+        attempted += 1
+        try:
+            r = page.evaluate(
+                "(u) => fetch(u, { credentials: 'include' }).then(x => x.json()).catch(e => ({ error: String(e) }))",
+                f"/wapi/zpgeek/job/card.json?securityId={quote(sec, safe='')}",
+            )
+            card = ((r or {}).get('zpData') or {}).get('jobCard') or {}
+            desc = str(card.get('postDescription') or '').strip()
+            if r.get('code') == 0 and desc:
+                j['jobDesc'] = desc[:JD_FILL_DESCRIPTION_MAX]
+                if not str(j.get('hrActive') or '').strip():
+                    j['hrActive'] = str(card.get('activeTimeDesc') or '').strip()
+                filled += 1
+                streak = 0
+            else:
+                streak += 1
+        except Exception:
+            streak += 1
+        human_sleep(JD_FILL_GAP_SECONDS, 0.35, 0.4)
+    if attempted:
+        log('📄', f'JD 补齐（card.json）：成功 {filled} / 尝试 {attempted} 条')
+    return filled, attempted
 
 
 def search_jobs(query: str, city: str, pages: int = 1, os_name: str | None = None,
@@ -271,6 +330,11 @@ def search_jobs(query: str, city: str, pages: int = 1, os_name: str | None = Non
                 log('⏳', f'等待 {delay}s 再取下一页…')
                 human_sleep(delay, 0.4, 1.5)
 
+        # JD 补齐（2026-12-08）：仍在页面会话内（with 块未退出），用 joblist 节点自带的
+        # securityId 逐岗调 card.json 回填 jobDesc / hrActive。失败静默，不阻断采集。
+        if last_code in (0, None) and all_jobs:
+            fill_boss_jd(page, all_jobs)
+
     # 保存会话 Cookie（登录态可能已在访问中刷新）
     try:
         # context 已随 with 关闭，Cookie 由后续 login/send 保存；此处仅记录
@@ -341,6 +405,8 @@ def format_jobs(raw_jobs: list) -> list:
             # 此前该字段从未透传 → TS 侧 publishTime 恒为空，priority.ts 的 freshnessPriority
             # 永远返回 0，新鲜度维度实际失效。这里统一转成前端能判级的文本。
             "publishTime": _fmt_publish_time(j.get('lastModifyTime') or j.get('lastModifyTimeStr') or j.get('publishTime')),
+            # card.json 的 activeTimeDesc 回填（fill_boss_jd）；供渲染层 HR 活跃度过滤
+            "hrActive": j.get('hrActive', ''),
             "description": j.get('jobDesc', ''),
             "recruiterName": j.get('bossName', ''),
             "bossTitle": j.get('bossTitle', ''),
