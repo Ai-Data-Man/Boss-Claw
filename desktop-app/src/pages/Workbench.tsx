@@ -62,6 +62,7 @@ import { sharedPacer, markDelivered, resetDeliveredSinceRest } from '@/lib/bossc
 import { isWithinActiveWindow, nextActiveStartMs, formatActiveWindow, batchRestDelayMs } from '@/lib/bossclaw/activityWindow';
 import { resolveCityCode, loadBossCityCodes } from '@/lib/bossclaw/searchUrl';
 import { camoufoxSearch, camoufoxSend, camoufoxStatus, isCamoufoxStopCode, isCamoufoxEnvCode, type CamoufoxJob } from '@/lib/bossclaw/camoufox';
+import { shouldPreferStealthChannel } from '@/lib/bossclaw/engineRouting';
 import { claimDelivery, isDeliveryClaimed, releaseDelivery } from '@/lib/bossclaw/deliveryLock';
 import type { JobMeta, PendingItem, TaskRun, TaskStage } from '@/lib/bossclaw/types';
 import { useAutoChatStore } from '@/store/useAutoChatStore';
@@ -1932,6 +1933,7 @@ export default function Workbench() {
     welfare: Array.isArray(j.welfare) ? j.welfare : [],
     recruiterName: j.recruiterName || '',
     publishTime: j.publishTime || '',
+    hrActive: j.hrActive || '',
   });
 
   /** 按指定平台执行一次采集（等待完成），返回本平台对整批队列的续行信号。
@@ -2185,21 +2187,27 @@ export default function Workbench() {
     }
   };
 
-  /** 通道 B：Camoufox 隐身投递（可选，设置「优先走隐身通道」时；仅 BOSS） */
+  /** 通道 B：Camoufox 隐身投递（判据见 engineRouting.shouldPreferStealthChannel；全平台） */
   const deliverCamoufox = async (candidate: PendingItem): Promise<void> => {
     const pf = String(candidate.job?.platform || 'boss') as JobPlatform;
-    const cfx0 = useSettingsStore.getState().config.camoufox || { enabled: false, os: 'windows', pages: 1, prefer: false };
-    if (!(cfx0.enabled && cfx0.prefer)) return;
+    const cfgC = useSettingsStore.getState().config;
+    const cfx0 = cfgC.camoufox || { enabled: false, os: 'windows', pages: 1, prefer: false };
+    // 守卫与 runNext 分派必须同判据：不一致会出现「分派进来、守卫静默返回」，
+    // 岗位停在「投递中」既不投递也不报错（2026-12-08 队列删除与隐身投递路由修复 B3）。
+    if (!shouldPreferStealthChannel(cfgC)) return;
     const liveCandidate = useDataStore.getState().pending.find((p) => p.id === candidate.id);
     const greeting = String(liveCandidate?.deliveryGreeting || liveCandidate?.analysis?.greeting || candidate.deliveryGreeting || candidate.analysis?.greeting || '').trim();
     if (!greeting) { pauseAssist('招呼语为空，无法通过 Camoufox 投递，请补充后再试'); return; }
-    const jobId = extractEncryptJobId(candidate.job);
+    // BOSS 只需 encryptJobId；非 BOSS 走 Python platform deliver，必须带岗位 url（无 url 服务端拒绝投递）
+    const jobId = pf === 'boss' ? extractEncryptJobId(candidate.job) : String(candidate.job?.jobId || '').trim();
     if (!jobId) { pauseAssist('岗位缺少 jobId，无法通过 Camoufox 投递'); return; }
+    const jobUrl = pf === 'boss' ? '' : String(candidate.job?.url || '').trim();
+    if (pf !== 'boss' && !jobUrl) { pauseAssist('岗位缺少详情链接，无法通过 Camoufox 投递'); return; }
     try {
       deliveryInFlightRef.current = true;
       setApplyStage('open_job');
       addLog('info', `通过 Camoufox 隐身通道投递：${candidate.job?.title || '岗位'}`);
-      const st = await camoufoxStatus();
+      const st = await camoufoxStatus(pf);
       if (!st.ready) { pauseAssist('Camoufox 引擎未就绪：' + (st.message || '请到设置页检测')); return; }
       setApplyStage('send_message');
       // 共享占位锁：若该岗位正被后台「自动沟通」投递，则工作台跳过（交给认领方）
@@ -2219,7 +2227,12 @@ export default function Workbench() {
           addLog('warn', `已暂停：${candidate.job?.title || '岗位'}（Camoufox 发送未下发，岗位仍在投递队列中）`);
           return;
         }
-        cfxResult = await camoufoxSend(jobId, greeting, cfx0.os);
+        cfxResult = await camoufoxSend(jobId, greeting, cfx0.os, pf, {
+          url: jobUrl,
+          company: candidate.job?.company,
+          recruiterName: candidate.job?.recruiterName,
+          title: candidate.job?.title,
+        });
       } finally {
         releaseDelivery(candidate.id, pf);
       }
@@ -2230,6 +2243,16 @@ export default function Workbench() {
       }
       const code = result.code ?? null;
       const msg = result.message || result.error || '投递失败';
+      // 外部网申岗（非 BOSS 平台状态机，code 600 / external=true）：按跳过收口——
+      // 原先会落 failed+暂停，把「平台无法代投」当成了故障。
+      if (result.external === true || code === 600) {
+        updatePending(candidate.id, { status: 'skipped', error: msg });
+        addLog('warn', `已跳过外部网申岗位：${candidate.job?.title || '岗位'}（${msg}）`);
+        setApplyStage(null);
+        recomputeStats();
+        if (useAppStore.getState().autoAssist) requestRunNext();
+        return;
+      }
       // 「已建立会话」= 该岗位已与 HR 沟通过（继续沟通入口）：不再按新投递判失败，
       // 移入「自动沟通」队列（status=opened，AutoChat 接管），不占用今日投递名额。
       if (/已建立会话|已沟通|继续沟通/.test(msg)) {
@@ -2502,13 +2525,20 @@ export default function Workbench() {
     // 岗位间隔节流不在这里等 —— 已挪到打开标签页之后，与页面加载并行（见各通道函数内）。
     if (!precheckDelivery()) return;
 
-    // 通道分派：非 BOSS → DOM 投递；BOSS 且优先隐身 → Camoufox；其余 → BOSS DOM。
+    // 通道分派（判据唯一权威 engineRouting.shouldPreferStealthChannel，2026-12-08）：
+    //   非 BOSS：优先隐身 → Camoufox 多平台投递（Python /send 已支持）；否则 webview DOM 投递
+    //   BOSS：  优先隐身 → Camoufox；否则 BOSS DOM 投递
+    // 原判据 `cfx0.enabled && cfx0.prefer` 不看 engineMode——用户把引擎切到 Camoufox 后
+    // 采集走隐身、投递仍回落 webview；且非 BOSS 平台此前无条件走 DOM，引擎切换对它完全无效。
     // 各通道内部自行 claim/release 投递锁（try/finally 保证配对），runNext 不再持有锁语义。
     const sendCfg = useSettingsStore.getState().config;
-    const cfx0 = sendCfg.camoufox || { enabled: false, os: 'windows', pages: 1, prefer: false };
     const pf = String(candidate.job?.platform || 'boss') as JobPlatform;
-    if (pf && pf !== 'boss') { await deliverNonBoss(candidate, url); return; }
-    if (cfx0.enabled && cfx0.prefer) { await deliverCamoufox(candidate); return; }
+    const stealth = shouldPreferStealthChannel(sendCfg);
+    if (pf !== 'boss') {
+      if (stealth) { await deliverCamoufox(candidate); return; }
+      await deliverNonBoss(candidate, url); return;
+    }
+    if (stealth) { await deliverCamoufox(candidate); return; }
     await deliverBossDom(candidate, url);
   };
 

@@ -337,6 +337,53 @@ export default function Tasks() {
     });
   };
 
+  // ===== 执行任务列表批量删除（2026-12-08）：勾选 + 全选 + 批删 =====
+  // 任务卡随采集组合累积（cr_*），逐条删确认成本高。执行中/排队中不可勾选（删除需先停止采集）；
+  // 批删确认期间任务可能开始执行，onOk 内逐条复检，执行中的自动跳过（与单删同守卫）。
+  const [checkedRuns, setCheckedRuns] = useState<Set<string>>(new Set());
+  const selectableRuns = useMemo(() => taskRuns.filter((t) => !isTaskBusy(t)), [taskRuns]);
+  const allRunsChecked = selectableRuns.length > 0 && selectableRuns.every((t) => checkedRuns.has(t.id));
+  const onToggleRunChecked = (id: string, busy: boolean) => {
+    if (busy) return;
+    setCheckedRuns((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+  const onToggleAllRuns = () => {
+    setCheckedRuns((prev) =>
+      selectableRuns.length > 0 && selectableRuns.every((t) => prev.has(t.id))
+        ? new Set()
+        : new Set(selectableRuns.map((t) => t.id)));
+  };
+  const onDeleteCheckedRuns = () => {
+    const items = taskRuns.filter((t) => checkedRuns.has(t.id));
+    if (!items.length) { message.info('请先勾选要删除的任务'); return; }
+    Modal.confirm({
+      title: `删除选中的 ${items.length} 个任务？`,
+      content: '仅移除任务记录，不影响已采集的岗位与投递进度。',
+      okText: '确认删除',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      onOk: () => {
+        // 勾选期间任务可能已开始执行：以 store 现值复检，执行中的跳过不删
+        const live = useDataStore.getState().taskRuns;
+        const del = items.filter((t) => {
+          const cur = live.find((r) => r.id === t.id);
+          return cur ? !isTaskBusy(cur) : true;
+        });
+        const skipped = items.length - del.length;
+        if (!del.length) { message.warning('选中的任务都在执行中，未删除（请先停止采集）'); return; }
+        del.forEach((t) => removeTaskRun(t.id));
+        addLog('warn', `已批量删除 ${del.length} 个任务记录${skipped ? `（另有 ${skipped} 个执行中已跳过）` : ''}`);
+        message.success(`已删除 ${del.length} 个任务${skipped ? `，${skipped} 个执行中已跳过` : ''}`);
+        setCheckedRuns(new Set());
+      },
+    });
+  };
+
   // 已停止 / 已跳过：进度区下方 stageLabel 已说明「已停止（未完成）」等原因，
   // 右侧不再重复展示状态标签（原先会外露裸英文 "skipped"）。
   const taskStatusMeta = (t: TaskRun) => {
@@ -370,7 +417,27 @@ export default function Tasks() {
           </div>
         }
         style={{ marginBottom: 16 }}
-        extra={<Text type="secondary" style={{ fontSize: 12 }}>采集任务自动生成 · 投递任务基于已确认的投递方向</Text>}
+        extra={
+          <Space size={10} wrap>
+            <Text type="secondary" style={{ fontSize: 12 }}>采集任务自动生成 · 投递任务基于已确认的投递方向</Text>
+            <Checkbox
+              checked={allRunsChecked}
+              disabled={!selectableRuns.length}
+              onChange={onToggleAllRuns}
+            >
+              全选
+            </Checkbox>
+            <Button
+              size="small"
+              danger
+              icon={<DeleteOutlined />}
+              onClick={onDeleteCheckedRuns}
+              disabled={!checkedRuns.size}
+            >
+              批量删除{checkedRuns.size ? `（${checkedRuns.size}）` : ''}
+            </Button>
+          </Space>
+        }
       >
         {taskRuns.length === 0 ? (
           <EmptyState
@@ -385,6 +452,11 @@ export default function Tasks() {
               const isCollectTask = String(t.id || '').startsWith('cr_');
               return (
                 <div key={t.id} className="task-row">
+                  <Checkbox
+                    checked={checkedRuns.has(t.id)}
+                    disabled={isTaskBusy(t)}
+                    onChange={() => onToggleRunChecked(t.id, isTaskBusy(t))}
+                  />
                   <div style={{ minWidth: 220 }}>
                     <Text strong style={{ fontSize: 14 }}>{t.directionName || (isCollectTask ? '搜索采集' : '投递任务')}</Text>
                     <Tag

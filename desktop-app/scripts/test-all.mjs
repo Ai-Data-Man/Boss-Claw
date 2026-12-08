@@ -53,6 +53,10 @@ const SUITES = [
   // 入库语义闸）。守住「默认关闭不变量」（与改码前基线逐项相等，夹具 fixtures/remote-jobs-baseline.json）
   // 与远程语义判定（远程办公 vs 远程面试陷阱）/ 硬约束豁免
   'remote-jobs-regression.mjs',
+  // 2026-12-08：队列管理与投递路由四件套 —— 待沟通队列删除出口（在途双守卫 + Modal.confirm）/
+  // 投递隐身路由判据真值表（engineRouting 唯一权威，engineMode=camoufox 生效、非 BOSS 同判据）/
+  // 执行任务列表批删全选 / BOSS 隐身采集 JD 补齐（card.json securityId + 三档护栏）
+  'queue-mgmt-regression.mjs',
   // issue #15：模型服务商预设与「切换服务商」必须逐字段一致（否则表现为「选不了其他模型」）
   'settings-provider-regression.mjs',
   // 2026-12-05：自签名网关修复 —— SSE 聚合 / 占位判定 / caPem 四层接线 / 本地自签 TLS 实测
