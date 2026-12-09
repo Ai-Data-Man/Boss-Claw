@@ -64,6 +64,25 @@ class IdentityRelaxTests(unittest.TestCase):
         self.assertEqual(r2['identityProbe']['recruiter'], '李四…')
 
 
+class PkNotificationFilterTests(unittest.TestCase):
+    """2026-12-09 实证：竞争者 PK 平台通知被当 HR 真实消息 → 首次打招呼被分流成跟聊回复
+    → 等外部 Agent → 什么都不发（用户三岗位全命中）。sysRe 必须过滤它。"""
+
+    PK_TEXT = '你与该职位竞争者PK情况共人投递，你超过竞争者优秀竞争者会，建议你查看详细分析'
+
+    def test_pk_notification_is_system(self):
+        import re
+        import camoufox_server as srv
+        # 从源码提取真实 sysRe 模式（守卫与实现同源，不复制第二份）
+        src = open(srv.__file__, encoding='utf-8').read()
+        pat = re.search(r'const sysRe = /(.+?)/;', src).group(1)
+        rx = re.compile(pat)
+        self.assertTrue(rx.search(self.PK_TEXT), 'PK 通知必须被判为系统消息')
+        # 反例：真人 HR 常见消息不得被误杀
+        for real in ['你好，看了你的简历挺匹配的，方便聊聊吗', '我们这个岗位收到很多人投递，你先发个简历吧', '期望薪资多少？']:
+            self.assertFalse(rx.search(real), f'真人消息被误杀：{real}')
+
+
 class NewHeaderStructureTests(unittest.TestCase):
     """BOSS 2026-12 改版：聊天头部新结构 top-info-content/user-info/name-content，
     旧候选（chat-header/name-box/chat-title）0 命中 → 身份永远读不到 → 500。

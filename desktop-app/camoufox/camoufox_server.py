@@ -1241,7 +1241,10 @@ def _read_hr_friend_context(page) -> dict:
                 .filter(el => el.getBoundingClientRect().width > 0);
             const clean = (s) => (s || '').replace(/[\\u200b-\\u200d\\ufeff\\u2060]/g, ' ').trim().replace(/\\s+/g, ' ').slice(0, 800);
             // BOSS 系统/提示类消息（打招呼确认、等待回复、简历被查看等）：不计入「真实消息」判定
-            const sysRe = /已向(TA|.{1,6})打了招呼|等待对方回复|请耐心等待|BOSS推荐|简历已被查看|系统消息|非常抱歉|未读/;
+            // 2026-12-09 实证补「竞争者 PK」通知（用户实测三岗位全被它劫持：被当 HR 真实消息 →
+            // needs_reply=true → 首次打招呼被分流成「跟聊回复」→ 等外部 Agent → 什么都不发）。
+            // 只用平台通知特有短语，避免误杀真人 HR 消息（如 HR 自己说「很多人投递」不算系统）。
+            const sysRe = /已向(TA|.{1,6})打了招呼|等待对方回复|请耐心等待|BOSS推荐|简历已被查看|系统消息|非常抱歉|未读|你与该职位竞争者|竞争者PK|超过竞争者|查看详细分析/;
             const history = [];
             let friendCount = 0;
             let last = '';
