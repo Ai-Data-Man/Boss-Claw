@@ -82,6 +82,15 @@ class PkNotificationFilterTests(unittest.TestCase):
         for real in ['你好，看了你的简历挺匹配的，方便聊聊吗', '我们这个岗位收到很多人投递，你先发个简历吧', '期望薪资多少？']:
             self.assertFalse(rx.search(real), f'真人消息被误杀：{real}')
 
+    def test_count_excludes_system_messages(self):
+        """count 只认真实 HR 消息：只有系统通知的会话 count=0（否则被误判'已建立会话'
+        走 701 跳过打招呼直接关窗——用户实测窗口开了没输入还标记完成）。"""
+        import re
+        import camoufox_server as srv
+        src = open(srv.__file__, encoding='utf-8').read()
+        self.assertIn('if (fromHr && !sys) {', src, 'friendCount 必须排除系统消息')
+        self.assertNotIn('if (fromHr) {\n                    friendCount', src)
+
 
 class NewHeaderStructureTests(unittest.TestCase):
     """BOSS 2026-12 改版：聊天头部新结构 top-info-content/user-info/name-content，

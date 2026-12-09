@@ -1258,9 +1258,12 @@ def _read_hr_friend_context(page) -> dict:
                 if (!s) continue; // 纯系统卡片没有文字，跳过
                 const sys = sysRe.test(s);
                 history.push({ fromHr: !!fromHr, text: s, sys: sys });
-                if (fromHr) {
+                // 2026-12-09：count 只认**真实** HR 消息（系统通知不计）——否则"会话里只有
+                // PK 通知"会被误判成"已建立会话"（count>0 且无需回复 → 701 跳过打招呼直接关窗，
+                // 用户实测：窗口开了、啥也没输入、还标记完成）。history 仍保留系统条目供上下文。
+                if (fromHr && !sys) {
                     friendCount += 1;
-                    if (!sys) last = s;
+                    last = s;
                 }
             }
             return { count: friendCount, last: last, history: history.slice(-30) };
