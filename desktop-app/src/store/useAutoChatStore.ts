@@ -561,6 +561,33 @@ async function chatJob(item: PendingItem, run: EngineRun): Promise<ChatJobOutcom
       return 'stop';
     }
 
+    // 身份校验证据不足（code 500，2026-12-09 起 Python 带诊断）：证据不足 ≠ 确定冲突，
+    // 原先整批停住会让一个「面板身份读不到」的岗位卡死全队列。改为逐岗 failed（带诊断）
+    // 后继续下一岗——602 真冲突仍整批停（见上）。诊断原文进 error 与日志，便于区分
+    // 「真串人」与「选择器读不到」，按样本校准（修复spec B / 任务 Q5）。
+    if (result.code === 500 && /无法确认当前聊天目标身份/.test(String(result.message || ''))) {
+      const probe = (result as { identityProbe?: { recruiter?: string; company?: string; pageUrl?: string } }).identityProbe;
+      const diag = probe
+        ? `（读到：${probe.recruiter || '—'} @ ${probe.company || '—'}；页面：${(probe.pageUrl || '').slice(0, 60) || '—'}）`
+        : '';
+      updatePending(item.id, {
+        status: 'failed',
+        error: `身份证据不足已跳过${diag}`,
+        retryable: true,
+      });
+      addChatLog({
+        level: 'warn',
+        stage: 'verify_chat_target',
+        jobId,
+        jobTitle: title,
+        company,
+        msg: `身份证据不足，本岗跳过继续下一岗${diag}`,
+        errorDetail: `期望：${item.job?.recruiterName || '—'} @ ${item.job?.company || '—'}。多为面板身份选择器读不到（页面改版/名字截断），非确定冲突；反复出现请反馈诊断原文。`,
+      });
+      addLog('warn', `身份证据不足（跳过继续）：${title}${diag}`);
+      return 'continue';
+    }
+
     // ===== 会话记录写入点（外部 Agent 接管，7.3.4）：拿到聊天记录后立即入账 =====
     // 位置在「已建立会话无需回复」与指纹两处早退之前——早退的会话同样入账（F52）。
     // 会话键必须用沟通结果返回的核验身份（conversationName/conversationCompany，F59）：
