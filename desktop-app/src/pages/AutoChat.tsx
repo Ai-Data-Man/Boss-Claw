@@ -32,7 +32,7 @@ import { useRuntimeLogsStore } from '@/store/useRuntimeLogsStore';
 import { useSettingsStore } from '@/store/useSettingsStore';
 import { useAutoChatStore } from '@/store/useAutoChatStore';
 import {
-  camoufoxStatus, camoufoxLogin, camoufoxLogout,
+  camoufoxStatus, camoufoxLogin, camoufoxLogout, camoufoxView,
   type CamoufoxStatus,
 } from '@/lib/bossclaw/camoufox';
 import { electronApi } from '@/lib/electronApi';
@@ -651,7 +651,24 @@ export default function AutoChat() {
                             )}
                           </div>
                           <div className="job-actions-left">
-                            <Button size="small" icon={<EyeOutlined />} onClick={() => p.job?.url && electronApi.external.open(p.job.url)} style={{ borderRadius: 6 }}>
+                            <Button
+                              size="small"
+                              icon={<EyeOutlined />}
+                              onClick={() => {
+                                const url = p.job?.url;
+                                if (!url) return;
+                                // 隐身模式下走隐身浏览器打开（带登录态，免重复登录）；
+                                // 查看是用户主动行为 → 窗口可见（camoufoxView 内部 background=false）。
+                                const cfg = useSettingsStore.getState().config;
+                                if (cfg.camoufox?.enabled && cfg.engineMode === 'camoufox') {
+                                  void camoufoxView(url, String(p.job?.platform || 'boss'), cfg.camoufox?.os)
+                                    .then((r) => { if (!r.ok) message.warning(r.error || '隐身查看失败，已不打开'); });
+                                  return;
+                                }
+                                electronApi.external.open(url);
+                              }}
+                              style={{ borderRadius: 6 }}
+                            >
                               打开岗位
                             </Button>
                             {/* 全状态可删（在途守卫在 onDeleteQueueItem 内）；确认走 Modal.confirm，不用 Popconfirm */}

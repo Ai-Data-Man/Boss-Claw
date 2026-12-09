@@ -50,7 +50,7 @@ from urllib.parse import urlparse, parse_qs, urlencode, quote
 from platforms.common import (
     log, human_delay, human_sleep, type_greeting_human,
     open_browser, goto_stable, load_cookies, save_cookies, clear_cookies, clear_session,
-    load_identity, cookie_file, detect_kernel, PLATFORMS,
+    load_identity, cookie_file, detect_kernel, PLATFORMS, background_mode_default, minimize_platform_windows, set_background_mode,
 )
 import platforms as platform_mods
 # BOSS 隐身通道的「基础求职条件」翻译层（issue #7 第五节）：
@@ -1125,6 +1125,30 @@ def _comparable_identity(value: str) -> str:
     return _norm_identity(text)
 
 
+def _truncated_prefix(value: str) -> str:
+    """截断值（含 …）取省略号前的可见前缀；不足 2 字返回 ''（1 字前缀不构成证据）。"""
+    text = str(value or '')
+    for mark in ('…', '...', '截断显示'):
+        if mark in text:
+            head = text.split(mark, 1)[0].strip()
+            return head if len(head) >= 2 else ''
+    return ''
+
+
+def _identity_matches(expected_key: str, exp_raw: str, act_raw: str) -> bool:
+    """单维度匹配（入参是**原始值**，截断信息不能先被归一抹掉）：完整相等；
+    或 actual 截断但前缀是 expected 的开头（放宽，2026-12-09）。
+
+    截断放宽的边界：前缀 ≥2 字且 expected 以其开头。1 字前缀不匹配（重名率过高）；
+    冲突判定仍只认「两个完整值明确不等」，不因截断误报冲突。"""
+    exp = _comparable_identity(exp_raw)
+    act = _comparable_identity(act_raw)
+    if exp and act:
+        return exp == act
+    prefix = _truncated_prefix(act_raw)
+    return bool(exp) and bool(prefix) and exp.startswith(prefix)
+
+
 def _resolve_target_conflict(expected: dict, actual: dict) -> bool:
     """A mismatch in either available, complete identity field is a conflict."""
     for expected_key, actual_key in (('recruiterName', 'recruiter'), ('company', 'company')):
@@ -1136,19 +1160,43 @@ def _resolve_target_conflict(expected: dict, actual: dict) -> bool:
     return False
 
 
-def _chat_target_error(expected: dict | None, actual: dict) -> dict | None:
-    """Fail closed when no complete identity field can verify the target."""
+def _chat_target_error(expected: dict | None, actual: dict, page_url: str = '') -> dict | None:
+    """Fail closed when no complete identity field can verify the target.
+
+    2026-12-09 放宽两形态（红线内，见修复spec B）：
+      · job_detail 弹窗形态（页面仍在岗位详情页，面板由「该岗位立即沟通」打开——
+        入口本身就是强身份证据）且 expected 双字段全空 → 放行；
+      · actual 截断（面板宽度不够显示全名）→ 前缀 ≥2 字且 expected 以其开头即匹配。
+    602 冲突口径不变（只认两个完整值明确不等）。500 返回体带 identityProbe 诊断
+    （读到什么/面板是否标记/页面形态），渲染层写入岗位 error 供用户自查。"""
     expected = expected or {}
     if _resolve_target_conflict(expected, actual):
         return {"ok": False, "code": 602, "conflict": True, "sent": False,
                 "message": "当前聊天 HR/公司与目标冲突，已暂停发送"}
+    matched = False
     for exp_key, act_key in (('recruiterName', 'recruiter'), ('company', 'company')):
-        exp = _comparable_identity(expected.get(exp_key))
-        act = _comparable_identity(actual.get(act_key))
-        if exp and exp == act and (exp_key != 'company' or len(exp) >= 2):
-            return None
+        if _identity_matches(exp_key, str(expected.get(exp_key) or ''), str(actual.get(act_key) or '')) \
+                and (exp_key != 'company' or len(_comparable_identity(expected.get(exp_key))) >= 2):
+            matched = True
+            break
+    if matched:
+        return None
+    exp_name = _comparable_identity(expected.get('recruiterName'))
+    exp_company = _comparable_identity(expected.get('company'))
+    on_job_detail = 'job_detail' in str(page_url or '')
+    if on_job_detail and not exp_name and not exp_company:
+        log('ℹ️', '岗位详情页弹窗沟通且无期望身份：按岗位入口证据放行（面板身份读不到不影响）')
+        return None
+    probe = {
+        "recruiter": str(actual.get('recruiter') or ''),
+        "company": str(actual.get('company') or ''),
+        "pageUrl": str(page_url or '')[:160],
+        "expectedRecruiter": str(expected.get('recruiterName') or ''),
+        "expectedCompany": str(expected.get('company') or ''),
+    }
     return {"ok": False, "code": 500, "sent": False,
-            "message": "无法确认当前聊天目标身份，已暂停，请人工核对"}
+            "message": "无法确认当前聊天目标身份，已暂停，请人工核对",
+            "identityProbe": probe}
 
 
 def _read_hr_friend_context(page) -> dict:
@@ -1685,14 +1733,17 @@ def chat_greeting(job_id: str, greeting: str, os_name: str | None = None,
                     "external": bool(err.get('external'))}
 
         try:
-            target_page.bring_to_front()
+            # 后台模式下窗口已最小化，bring_to_front 会把窗口拉回前台违背后台化目标；
+            # 仅「可见模式」需要（对齐多标签时把沟通页带到最前，方便用户围观）。
+            if not background_mode_default():
+                target_page.bring_to_front()
         except Exception:
             pass
 
         # A panel must supply comparable identity evidence, not a recommendation
         # elsewhere in the document. Missing evidence is not permission to send.
         header_identity = _chat_header_identity(target_page, require_marked=True)
-        target_error = _chat_target_error(expected, header_identity)
+        target_error = _chat_target_error(expected, header_identity, page_url=target_page.url)
         if target_error:
             save_cookies(page.context)
             return target_error
@@ -1758,7 +1809,7 @@ def chat_greeting(job_id: str, greeting: str, os_name: str | None = None,
                 attachment_error = {"ok": False, "code": 500,
                                     "message": "文字已确认发送，但聊天面板已变化，未发送附件"}
             else:
-                attachment_error = _chat_target_error(expected, _chat_header_identity(target_page, require_marked=True))
+                attachment_error = _chat_target_error(expected, _chat_header_identity(target_page, require_marked=True), page_url=target_page.url)
             if attachment_error:
                 save_cookies(page.context)
                 return {**attachment_error, "sent": True}
@@ -1803,7 +1854,7 @@ def chat_greeting(job_id: str, greeting: str, os_name: str | None = None,
 # ============================================================
 def do_login(timeout: int = 180, os_name: str | None = None) -> dict:
     log('🔐', '打开登录窗口，请用手机 BOSS App 扫码')
-    with open_browser(os_name=os_name, headless=False, platform='boss') as page:
+    with open_browser(os_name=os_name, headless=False, platform='boss', background=False) as page:
         cookies = load_cookies()
         if cookies:
             try:
@@ -2314,6 +2365,10 @@ class CamoufoxHandler(BaseHTTPRequestHandler):
             return self._send(403, {"ok": False, "error": "token denied"})
         body = self._read_body()
         platform = str(body.get('platform') or 'boss').strip().lower() or 'boss'
+        # 窗口后台化开关（2026-12-09）：渲染层设置随每次请求下发；桥常驻、env 只读一次，
+        # 请求级应用才能「改设置立即生效」。login/view 在 open_browser 显式 background=False 不受影响。
+        if 'background' in body:
+            set_background_mode(bool(body.get('background')))
         if platform not in PLATFORMS:
             return self._send(400, {"ok": False, "error": f"不支持的平台：{platform}"})
 
@@ -2416,6 +2471,36 @@ class CamoufoxHandler(BaseHTTPRequestHandler):
                 _release_watch_before_clear(platform)
                 clear_session(platform)
                 return self._send(200, {"ok": True, "loggedIn": False})
+
+            # 隐身查看岗位（2026-12-09）：用隐身浏览器的登录态打开任意岗位/页面 URL。
+            # 动机：「打开岗位」原走系统浏览器（无隐身 Cookie → 要求重复登录）。
+            # 用户主动查看 → 窗口必须可见（background=False，不受后台化开关影响）。
+            # 与自动动作共用 profile：占用时 open_browser 自动降级一次性 profile（Cookie 仍注入）。
+            if parsed.path == '/view':
+                url = str(body.get('url') or '').strip()
+                if not url.startswith(('http://', 'https://')):
+                    return self._send(400, {"ok": False, "error": "缺少合法 url"})
+                os_name = body.get('os') or None
+                try:
+                    with open_browser(os_name=os_name, headless=False, platform=platform, background=False) as vpage:
+                        cookies = load_cookies(platform)
+                        if cookies:
+                            try:
+                                vpage.context.add_cookies(cookies)
+                            except Exception as e:
+                                log('⚠️', f'[{platform}] view 注入 Cookie 失败：{e}')
+                        vpage.goto(url, wait_until="domcontentloaded", timeout=30000)
+                        # 等用户看完自行关窗（窗口关闭 → page.is_closed）；兜底自动关须早于
+                        # 渲染层 fetch 的 240s 超时（否则渲染层已放弃、窗口还锁着 profile）。
+                        deadline = time.time() + 230
+                        while time.time() < deadline and not vpage.is_closed():
+                            time.sleep(1.0)
+                        result = {"ok": True, "viewed": True,
+                                  "closed": vpage.is_closed(),
+                                  "message": "查看结束（窗口已关闭或到达 5 分钟上限）"}
+                    return self._send(200, result)
+                except Exception as e:
+                    return self._send(200, {"ok": False, "error": f'隐身查看失败：{str(e)[:120]}'})
 
             # 常驻「AI 跟聊」会话监听：start / scan / open / send / stop / status
             # 命令在单线程执行器内串行执行（Playwright 线程亲和）；浏览器操作较慢，给足超时。

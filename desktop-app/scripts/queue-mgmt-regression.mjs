@@ -129,6 +129,28 @@ try {
   }
   if (pyNote) console.log('  ⚠ ' + pyNote);
 
+  // ===== F 窗口后台化 / 身份诊断 / view 通道（2026-12-09）=====
+  const pySrc = readFileSync(join(root, 'camoufox', 'camoufox_server.py'), 'utf8');
+  const commonPy = readFileSync(join(root, 'camoufox', 'platforms', 'common.py'), 'utf8');
+  ok('F1 open_browser 支持后台化（background 形参 + 启动即最小化）', /def open_browser\([^)]*background: bool \| None = None\)/.test(commonPy) && /minimize_platform_windows\(\)/.test(commonPy));
+  ok('F1 最小化只匹配 camoufox 进程（不误伤用户 Firefox）', /'camoufox' in exe\.rsplit\('\/', 1\)\[-1\]/.test(commonPy.replace(/\\\\/g, '\\')));
+  ok('F1 login 显式可见（background=False 豁免）', /def do_login[\s\S]{0,300}open_browser\([^)]*background=False\)/.test(pySrc));
+  ok('F1 bring_to_front 仅可见模式执行（后台模式跳过）', /if not background_mode_default\(\):\s*\n\s*target_page\.bring_to_front\(\)/.test(pySrc));
+  ok('F1 请求级开关：do_POST 应用 body.background', /if 'background' in body:/.test(pySrc) && /set_background_mode\(bool\(body\.get\('background'\)\)\)/.test(pySrc));
+  const camoufoxTs = readFileSync(join(root, 'src', 'lib', 'bossclaw', 'camoufox.ts'), 'utf8');
+  ok('F1 渲染层 camoufoxCall 注入 backgroundMode（请求级下发）', /merged\.background = useSettingsStore\.getState\(\)\.config\.camoufox\?\.backgroundMode !== 'visible'/.test(camoufoxTs));
+  ok('F1 设置默认后台（defaults）+ 类型', /backgroundMode\?: 'background' \| 'visible'/.test(readFileSync(join(root, 'src', 'lib', 'bossclaw', 'types.ts'), 'utf8')) && /backgroundMode: 'background',/.test(readFileSync(join(root, 'src', 'lib', 'bossclaw', 'defaults.ts'), 'utf8')));
+  ok('F2 身份 500 带诊断（identityProbe）', /"identityProbe": probe/.test(pySrc));
+  ok('F2 弹窗形态+双空放行（page_url 入参）', /on_job_detail and not exp_name and not exp_company:/.test(pySrc));
+  ok('F2 截断前缀匹配（≥2 字且 expected 开头）', /def _truncated_prefix/.test(pySrc) && /exp\.startswith\(prefix\)/.test(pySrc));
+  const acStore = codeOnly(readFileSync(join(root, 'src', 'store', 'useAutoChatStore.ts'), 'utf8'));
+  ok('F2 渲染层：身份 500 → continue（不再停整批），602 仍 stop', /result\.code === 500 && \/无法确认当前聊天目标身份\/\.test\(String\(result\.message/.test(acStore) && /身份证据不足已跳过/.test(acStore));
+  ok('F3 桥 /view 路由（可见窗口 + 230s 兜底 < 渲染层 240s 超时）', /parsed\.path == '\/view'/.test(pySrc) && /deadline = time\.time\(\) \+ 230/.test(pySrc));
+  ok('F3 主进程 pathMap 含 view', /view: '\/view'/.test(readFileSync(join(root, 'electron', 'main.cjs'), 'utf8')));
+  ok('F3 camoufoxView（background=false 恒可见）', /export function camoufoxView\(/.test(camoufoxTs) && /camoufoxCall\('view', \{ url, platform, os: os \|\| undefined, background: false \}\)/.test(camoufoxTs));
+  ok('F3 AutoChat 打开岗位：camoufox 模式走隐身查看', /cfg\.camoufox\?\.enabled && cfg\.engineMode === 'camoufox'/.test(codeOnly(readFileSync(join(root, 'src', 'pages', 'AutoChat.tsx'), 'utf8'))) && /camoufoxView\(url, String\(p\.job\?\.platform \|\| 'boss'\)/.test(readFileSync(join(root, 'src', 'pages', 'AutoChat.tsx'), 'utf8')));
+  ok('F4 非 BOSS already 短路 → opened（先于成功分支，不占配额）', /pf !== 'boss' && \/-already\$\/\.test\(String\(result\.method \|\| ''\)\)/.test(wb) && wb.indexOf("-already$/.test(String(result.method") < wb.indexOf('if (result.ok && result.sent)'));
+
   // ===== E 已安装产物核对（存在时）：A2 在途守卫文案为新代码独有锚点 =====
   const installedAsar = process.env.BOSSCLAW_INSTALLED_ASAR
     || (process.platform === 'win32' && process.env.LOCALAPPDATA

@@ -266,6 +266,8 @@ export interface AppConfig {
     pages: number;
     /** 隐身搜索/发送时是否强制走 Camoufox（true）或仅在 webview 失败时兜底（false） */
     prefer: boolean;
+    /** 隐身窗口工作方式（2026-12-09）：background=启动即最小化不抢前台（默认，任务栏可点开）；visible=保持前台可见（旧行为）。login/view 恒可见不受影响 */
+    backgroundMode?: 'background' | 'visible';
   };
   model: {
     provider: ModelProvider;

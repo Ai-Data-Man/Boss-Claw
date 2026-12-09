@@ -5,6 +5,9 @@
 //   - 隐身发送（friend/add.json + 页面点击兜底）
 //   - 扫码登录（可见窗口）
 // 安全不变量与 Boss-claw 其余投递链路一致：code 36/32 立即停止、交人工处理。
+// 窗口后台化开关（2026-12-09）：camoufoxCall 随每次请求下发 background 标志——
+// 桥是常驻进程、env 只读一次，请求级下发才能让设置页开关立即生效。
+import { useSettingsStore } from '@/store/useSettingsStore';
 
 /**
  * 单次搜索页数上限（issue #7 P2）。
@@ -148,7 +151,7 @@ export interface CamoufoxLoginResult {
   error?: string;
 }
 
-export type CamoufoxAction = 'search' | 'send' | 'chat' | 'chatWatch' | 'login' | 'logout' | 'clear' | 'platforms' | 'progress';
+export type CamoufoxAction = 'search' | 'send' | 'chat' | 'chatWatch' | 'login' | 'logout' | 'view' | 'clear' | 'platforms' | 'progress';
 
 // ===== 常驻「AI 跟聊」会话监听（/chat-watch）=====
 // 单一常驻浏览器停在 BOSS 会话页：scan 读会话列表 → open 切会话读聊天记录 → send 回复。
@@ -238,7 +241,13 @@ export async function camoufoxCall<T = any>(action: CamoufoxAction, payload?: Re
   }
   CAMOUFOX_IN_FLIGHT.add(key);
   try {
-    const r = await window.electron?.camoufoxCall?.(action, payload || {});
+    // 窗口后台化开关（2026-12-09）随每次请求下发：桥常驻、env 只读一次，
+    // 请求级下发才能「设置改了立即生效」。显式传了 background 的调用（view/login）不被覆盖。
+    const merged = { ...payload };
+    if (merged.background === undefined) {
+      merged.background = useSettingsStore.getState().config.camoufox?.backgroundMode !== 'visible';
+    }
+    const r = await window.electron?.camoufoxCall?.(action, merged);
     return (r as T) ?? ({ ok: false, error: '主进程未暴露 camoufox 接口' } as T);
   } finally {
     CAMOUFOX_IN_FLIGHT.delete(key);
@@ -374,6 +383,12 @@ export function camoufoxLogin(timeout = 180, os?: string, platform: string = 'bo
 /** 清除 Camoufox 会话 Cookie（platform 默认 boss） */
 export function camoufoxLogout(platform: string = 'boss'): Promise<{ ok: boolean }> {
   return camoufoxCall('logout', { platform });
+}
+
+/** 隐身查看任意岗位/页面 URL：用隐身浏览器登录态打开（可见窗口，等用户关窗），
+ *  解决「打开岗位走系统浏览器要求重复登录」。阻塞至窗口关闭（桥内 5 分钟兜底）。 */
+export function camoufoxView(url: string, platform: string = 'boss', os?: string): Promise<{ ok: boolean; viewed?: boolean; message?: string; error?: string }> {
+  return camoufoxCall('view', { url, platform, os: os || undefined, background: false });
 }
 
 /** 停止 Camoufox 桥（释放资源） */

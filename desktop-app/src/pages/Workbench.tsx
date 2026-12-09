@@ -2310,6 +2310,17 @@ export default function Workbench() {
         releaseDelivery(candidate.id, pf);
       }
       const result = cfxResult;
+      // 非 BOSS 平台的「已投递」短路（base.py already 状态机：ok+sent+method 尾缀 -already）：
+      // 必须先于成功分支判定——它也带 sent=true，但那次「成功」是历史投递，
+      // 不该占今天的配额（此前 bug：计成投递成功占用当日名额）。
+      if (pf !== 'boss' && /-already$/.test(String(result.method || ''))) {
+        updatePending(candidate.id, { status: 'opened', error: '此前已投递/已沟通，移入自动沟通队列' });
+        addLog('warn', `检测到非 BOSS 平台「已投递」短路，已移入自动沟通队列：${candidate.job?.title || '岗位'}`);
+        setApplyStage(null);
+        recomputeStats();
+        if (useAppStore.getState().autoAssist) requestRunNext();
+        return;
+      }
       if (result.ok && result.sent) {
         handleDelivered(candidate.id);
         return;

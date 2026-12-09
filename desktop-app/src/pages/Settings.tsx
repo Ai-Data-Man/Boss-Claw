@@ -2462,6 +2462,13 @@ export default function Settings({ isVisible = true }: { isVisible?: boolean }) 
               </div>
               <div className="setting-actions" style={{ marginTop: 12 }}>
                 <Space wrap>
+                  <Text>窗口后台运行</Text>
+                  <Tooltip title="开启后隐身浏览器窗口启动即最小化、不抢占前台（任务栏图标可随时点开查看；扫码登录与主动查看岗位的窗口仍会正常显示）。切出窗口不影响自动沟通工作。">
+                    <Switch
+                      checked={cfxConfig.backgroundMode !== 'visible'}
+                      onChange={(v) => setConfig({ camoufox: { ...cfxConfig, backgroundMode: v ? 'background' : 'visible' } })}
+                    />
+                  </Tooltip>
                   <Text>优先隐身通道</Text>
                   <Switch
                     checked={cfxConfig.prefer}

@@ -130,6 +130,8 @@ export const DEFAULT_CONFIG: AppConfig = {
     os: 'windows',
     pages: 1,
     prefer: false,
+    // 窗口默认后台化：不抢前台（用户实证失焦不影响工作；想围观时任务栏点开或切 visible）
+    backgroundMode: 'background',
   },
   model: {
     // P1-10：默认模型名/端点由 providerPresets.ts 单源提供，勿再手写模型名（改一处即可）
