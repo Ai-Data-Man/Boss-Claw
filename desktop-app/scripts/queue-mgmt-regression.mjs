@@ -142,6 +142,7 @@ try {
   ok('F1 设置默认后台（defaults）+ 类型', /backgroundMode\?: 'background' \| 'visible'/.test(readFileSync(join(root, 'src', 'lib', 'bossclaw', 'types.ts'), 'utf8')) && /backgroundMode: 'background',/.test(readFileSync(join(root, 'src', 'lib', 'bossclaw', 'defaults.ts'), 'utf8')));
   ok('F2 身份 500 带诊断（identityProbe）', /"identityProbe": probe/.test(pySrc));
   ok('F2 弹窗形态+双空放行（page_url 入参）', /on_job_detail and not exp_name and not exp_company:/.test(pySrc));
+  ok('F2 头部候选含 2026-12 新结构（真机取证：旧候选 0 命中致 500）', pySrc.includes('.top-info-content,[class*="top-info-content"],.user-info-wrap') && /companyNewStyle/.test(pySrc));
   ok('F2 截断前缀匹配（≥2 字且 expected 开头）', /def _truncated_prefix/.test(pySrc) && /exp\.startswith\(prefix\)/.test(pySrc));
   const acStore = codeOnly(readFileSync(join(root, 'src', 'store', 'useAutoChatStore.ts'), 'utf8'));
   ok('F2 渲染层：身份 500 → continue（不再停整批），602 仍 stop', /result\.code === 500 && \/无法确认当前聊天目标身份\/\.test\(String\(result\.message/.test(acStore) && /身份证据不足已跳过/.test(acStore));

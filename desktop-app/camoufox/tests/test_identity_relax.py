@@ -64,15 +64,27 @@ class IdentityRelaxTests(unittest.TestCase):
         self.assertEqual(r2['identityProbe']['recruiter'], '李四…')
 
 
+class NewHeaderStructureTests(unittest.TestCase):
+    """BOSS 2026-12 改版：聊天头部新结构 top-info-content/user-info/name-content，
+    旧候选（chat-header/name-box/chat-title）0 命中 → 身份永远读不到 → 500。
+    headers 候选必须含新结构类名（源码锚点守住，防回退）。"""
+
+    def test_headers_include_new_structure(self):
+        import camoufox_server as s
+        self.assertIn('.top-info-content', s._CHAT_CONTEXT_SCRIPT)
+        self.assertIn('.user-info', s._CHAT_CONTEXT_SCRIPT)
+        self.assertIn('.name-content', s._CHAT_CONTEXT_SCRIPT)
+        # company 新结构兜底：.name-text 的兄弟 span 取法存在
+        self.assertIn('companyNewStyle', s._CHAT_CONTEXT_SCRIPT)
+
+
 class BackgroundModeTests(unittest.TestCase):
     def tearDown(self):
-        srv.set_background_mode  # noqa: B018 - 仅确保导入可用
         from platforms import common
         common._BACKGROUND_OVERRIDE = None
 
     def test_runtime_override(self):
         from platforms import common
-        self.assertTrue(common.background_mode_default() or not common.background_mode_default())  # env 读得动
         common.set_background_mode(False)
         self.assertFalse(common.background_mode_default())
         common.set_background_mode(True)

@@ -771,8 +771,12 @@ _CHAT_CONTEXT_SCRIPT = r"""
   };
   const excluded = '[class*="similar-job"],[class*="recommend"],[class*="user-list"],' +
     '[class*="friend-list"],[class*="conversation-list"],[class*="contact-list"]';
+  // 头部候选两代结构（2026-12-09 真机取证）：旧版 chat-header / name-box / chat-title；
+  // 新版改版为 top-info-content > user-info-wrap > user-info > base-info > name-content > .name-text
+  // —— 旧候选在新结构 0 命中，identityHeaders 为空集，身份永远读不到 → 500「无法确认」。
   const headers = '.chat-header,[class*="chat-header"],[class*="chatHeader"],.name-box,' +
-    '[class*="chat-title"]';
+    '[class*="chat-title"],.top-info-content,[class*="top-info-content"],.user-info-wrap,' +
+    '.user-info,[class*="user-info"],.name-content,[class*="name-content"]';
   const messages = '.chat-message,.im-list,[class*="chat-message"],[class*="message-list"]';
   const chatPanel = '.chat-conversation,[class*="chat-conversation"],[class*="chat-panel"],' +
     '[class*="chat-window"],[class*="chatWindow"],[class*="geek-chat"]';
@@ -832,8 +836,26 @@ _CHAT_CONTEXT_SCRIPT = r"""
     }
     return found.size === 1 ? Array.from(found)[0] : '';
   };
+  // 新版结构（2026-12-09 真机）：公司名是 .name-text 的**无类名兄弟 span**（其后才是
+  // base-title/position-name/salary/city 等带类名标签）——按兄弟关系兜底取第一个。
+  const companyNewStyle = () => {
+    const found = new Set();
+    for (const header of identityHeaders) {
+      for (const nt of header.querySelectorAll('.name-text')) {
+        const scope = nt.parentElement;
+        if (!scope) continue;
+        for (const sib of scope.querySelectorAll('span')) {
+          if (sib === nt || sib.matches('.name-text,.base-title,.position-name,.salary,.city,.time')) continue;
+          if (!visible(sib)) continue;
+          const v = (sib.textContent || '').trim();
+          if (v && v.length >= 2 && v.length <= 30) { found.add(v); break; }
+        }
+      }
+    }
+    return found.size === 1 ? [...found][0] : '';
+  };
   return {found: true, recruiter: values('.name-text,[class*="chat-title"] .name,[class*="friend-name"]'),
-    company: values('.name-box span:nth-child(2),[class*="company-name"]')};
+    company: values('.name-box span:nth-child(2),[class*="company-name"]') || companyNewStyle()};
 }
 """
 
