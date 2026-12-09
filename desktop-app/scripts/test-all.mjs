@@ -57,6 +57,11 @@ const SUITES = [
   // 投递隐身路由判据真值表（engineRouting 唯一权威，engineMode=camoufox 生效、非 BOSS 同判据）/
   // 执行任务列表批删全选 / BOSS 隐身采集 JD 补齐（card.json securityId + 三档护栏）
   'queue-mgmt-regression.mjs',
+  // 2026-12-10 reopen：定时沟通消费/结束 + 自动跟聊关闭语义 + 查看会话 —— 直接驱动真实
+  // store/scheduler/camoufox 客户端（esbuild bundle + window.electron 桩 + 假时钟）：
+  // approved_queue 消费与空队列收口（现场 259 岗 0/0 空转）、needsReply 关闭态转人工、
+  // 生成期关开关不发、view 按 url 去重（第二次查看不再回落系统浏览器）、Python 查看会话单测
+  'scheduled-chat-regression.mjs',
   // issue #15：模型服务商预设与「切换服务商」必须逐字段一致（否则表现为「选不了其他模型」）
   'settings-provider-regression.mjs',
   // 2026-12-05：自签名网关修复 —— SSE 聚合 / 占位判定 / caPem 四层接线 / 本地自签 TLS 实测

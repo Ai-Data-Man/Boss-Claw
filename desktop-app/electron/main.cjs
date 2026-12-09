@@ -3491,7 +3491,7 @@ app.whenReady().then(async () => {
   // 后台预热隐身引擎（读取持久化状态 + 预拉起 Python 桥），登录不再承担冷启动卡顿
   warmUpCamoufox();
 
-  // ===== 本地控制桥（可选；开启条件见 control-bridge.cjs：BOSSCLAW_CONTROL=1 或 --control-bridge）=====
+  // ===== 本地控制桥（默认开启，2026-12-09 起；关闭方式见 control-bridge.cjs）=====
   // 供 bossclaw-mcp 等外部 agent 读取实时状态 / 执行白名单动作（切页、暂停投递、截图…）。
   // 只监听 127.0.0.1 且要求 token；单向链路：仅 agent→MCP→应用，应用从不反向调 agent。
   try {

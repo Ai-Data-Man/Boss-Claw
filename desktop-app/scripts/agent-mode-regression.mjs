@@ -627,11 +627,12 @@ const resetQueue = () => {
   eq('T17b 显式关闭 hardDisabled', en3.hardDisabled, true);
   eq('T17b 显式关闭 enabled', en3.enabled, false);
   eq('T17b 显式关闭时 startControlBridge 返回 null', startControlBridge({ app: { getPath: () => dirOk }, getWindow: () => null, log: () => {} }), null);
-  // ④ 未开启：enabled 为假
+  // ④ 默认开启（2026-12-09 起）：无 env 无 flag 时 enabled 为真且非硬禁用
   delete process.env.BOSSCLAW_CONTROL;
+  process.argv = process.argv.filter((a) => !/^(--control-bridge|--bossclaw-control|--no-control-bridge|--bossclaw-no-control)$/.test(a));
   const en4 = resolveEnablement();
-  eq('T17b 未开启 enabled', en4.enabled, false);
-  eq('T17b 未开启 hardDisabled 为假', en4.hardDisabled, false);
+  eq('T17b 默认开启 enabled', en4.enabled, true);
+  eq('T17b 默认开启 hardDisabled 为假', en4.hardDisabled, false);
   process.env.BOSSCLAW_CONTROL = '1'; // 还原（后续用例若读 env）
 }
 

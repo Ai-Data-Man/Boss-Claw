@@ -31,11 +31,12 @@ import { useDataStore } from '@/store/useDataStore';
 import { useRuntimeLogsStore } from '@/store/useRuntimeLogsStore';
 import { useSettingsStore } from '@/store/useSettingsStore';
 import { useAutoChatStore } from '@/store/useAutoChatStore';
+import { useAppStore } from '@/store/useAppStore';
+import { viewChannelFor } from '@/lib/bossclaw/engineRouting';
 import {
   camoufoxStatus, camoufoxLogin, camoufoxLogout, camoufoxView,
   type CamoufoxStatus,
 } from '@/lib/bossclaw/camoufox';
-import { electronApi } from '@/lib/electronApi';
 import {
   isLockedOut, cooldownRemaining, SAFETY_LIMITS,
 } from '@/lib/bossclaw/safety';
@@ -92,6 +93,7 @@ export default function AutoChat() {
   const removeImageResume = useDataStore((s) => s.removeImageResume);
   const storeCommunicationInfo = useDataStore((s) => s.communicationInfo);
   const setCommunicationInfo = useDataStore((s) => s.setCommunicationInfo);
+  const setPending = useDataStore((s) => s.setPending);
   const profile = useDataStore((s) => s.profile);
 
   const config = useSettingsStore(useShallow((s) => s.config));
@@ -233,6 +235,12 @@ export default function AutoChat() {
     () => pending.filter((p) => (p.status === 'approved' || p.status === 'opened') && platformEnabled(config, String(p.job?.platform || 'boss') as JobPlatform)).length,
     [pending, config]
   );
+  // 「可批准的待确认」数（启用平台的 pending）：零已批准但有待确认时，「开始批量沟通」
+  // 不再死禁用——点击走「批准全部并开始」确认框（2026-12-09 S13）。
+  const approvableCount = useMemo(
+    () => pending.filter((p) => p.status === 'pending' && platformEnabled(config, String(p.job?.platform || 'boss') as JobPlatform)).length,
+    [pending, config]
+  );
   const sentCount = useMemo(() => pending.filter((p) => p.status === 'sent').length, [pending]);
   const failedCount = useMemo(() => pending.filter((p) => p.status === 'failed').length, [pending]);
 
@@ -327,8 +335,58 @@ export default function AutoChat() {
       message.warning('隐身引擎未就绪：' + (st.message || '请先下载 Camoufox 隐身引擎内核（暂未下载）'));
       return;
     }
+    // 批量只消费「已批准」岗位；待确认岗位在此页没有批准入口（工作台才有）——
+    // 二者都空才是真没岗位；只有待确认时给一条显式路径：确认框内批准并开始（2026-12-09 S13）。
+    const waitingApprove = pending.filter((p) => p.status === 'pending' && platformEnabled(config, String(p.job?.platform || 'boss') as JobPlatform));
+    if (!batchQueue.length && !waitingApprove.length) {
+      message.info('没有待沟通的岗位（请先在工作台采集岗位并确认）');
+      return;
+    }
     if (!batchQueue.length) {
-      message.info('没有待沟通的岗位（请先在工作台确认岗位或批准进入队列）');
+      // 前置闸（引擎就绪/登录）先于批准流程：闸不过只提示原因，不动队列状态。
+      const involved0 = [...new Set(waitingApprove.map((p) => String(p.job?.platform || 'boss')))];
+      for (const pf of involved0) {
+        if (pf === 'boss') {
+          if (!st.engine?.loggedIn) { message.warning('BOSS 未登录或登录态已失效：请先在上方「BOSS 直聘」卡片扫码登录后再启动'); return; }
+          continue;
+        }
+        let pst = cfxPlatformLogin[pf];
+        if (!pst) pst = await refreshPlatformStatus(pf);
+        if (!pst?.engine?.loggedIn) { message.warning(`平台「${platformLabel(pf as JobPlatform)}」未登录，请先在下方扫码登录后再启动`); return; }
+      }
+      Modal.confirm({
+        title: `待沟通队列为空：${waitingApprove.length} 个岗位还在「待确认」`,
+        content: `批量沟通只处理已批准的岗位。点击下方按钮将批准全部待确认岗位（缺招呼语的会留在待确认）并立即开始批量沟通。`,
+        okText: '批准全部并开始',
+        cancelText: '取消',
+        onOk: () => {
+          // 与工作台「批量确认」同口径：无招呼语者不入队（保持待确认），不静默兜底
+          const noGreeting: string[] = [];
+          const approvedIds = new Set(
+            waitingApprove
+              .filter((p) => {
+                const g = String(p.deliveryGreeting || p.analysis?.greeting || '').trim();
+                if (!g) { noGreeting.push(p.job?.title || p.id); return false; }
+                return true;
+              })
+              .map((p) => p.id),
+          );
+          if (!approvedIds.size) {
+            message.warning('待确认岗位均无求职招呼语，请先补充后再批量沟通');
+            return;
+          }
+          // 注意状态用 'approved'（自动沟通引擎只消费 approved/opened）；
+          // 'approved_queue' 是工作台投递队列的态，用错会掉出批量沟通队列。
+          const next = rerankPending(
+            pending.map((p) => (approvedIds.has(p.id) ? { ...p, status: 'approved' as const, approvedAt: Date.now() } : p)),
+            useSettingsStore.getState().config,
+          );
+          setPending(next);
+          addLog('success', `已批量批准 ${approvedIds.size} 个岗位并开始批量沟通${noGreeting.length ? `（另有 ${noGreeting.length} 个缺招呼语留在待确认）` : ''}`);
+          if (noGreeting.length) message.warning(`${noGreeting.length} 个岗位缺少招呼语，未入队（留在「待确认」）`);
+          start();
+        },
+      });
       return;
     }
     // 多平台适配：验证队列中各平台均已登录（独立验证，未登录平台阻断启动）
@@ -356,11 +414,17 @@ export default function AutoChat() {
     }
     // 启动后台持久沟通：切到工作台仍继续运行，新批准的岗位会自动加入
     start();
-  }, [profile, config, batchQueue, start, cfxPlatformLogin, refreshPlatformStatus]);
+  }, [profile, config, pending, batchQueue, start, cfxPlatformLogin, refreshPlatformStatus, setPending, addLog]);
 
   // ===== AI 跟聊监听：常驻巡检已投递的 BOSS 会话，HR 回消息即带上下文自动回复 =====
   const handleToggleWatch = useCallback(async (on: boolean) => {
     if (!on) { setWatch(false); return; }
+    // hrAutoReply=false（2026-12-10）：用户定盘「只自动初次沟通」——监听的本职就是自动回复，
+    // 总开关关闭时拒绝启动，避免开了个永远不该工作的循环。
+    if (config.hrAutoReply === false) {
+      message.warning('已关闭「HR 回复自动跟聊」：跟聊监听不会自动回复（HR 回复请手动处理）。要恢复请先打开右侧「HR 回复自动跟聊」开关');
+      return;
+    }
     if (!profile) { message.warning('请先在简历中心生成职业画像'); return; }
     if (isLockedOut(config)) {
       message.warning(`账号处于冷却期（剩余约 ${Math.ceil(cooldownRemaining(config) / 60000)} 分钟），暂不能开启跟聊监听`);
@@ -430,7 +494,7 @@ export default function AutoChat() {
                     type="primary"
                     icon={<CaretRightOutlined />}
                     onClick={handleStartBatch}
-                    disabled={queueCount === 0}
+                    disabled={queueCount === 0 && approvableCount === 0}
                     className="btn-uniform btn-start-batch"
                   >
                     开始批量沟通
@@ -657,15 +721,20 @@ export default function AutoChat() {
                               onClick={() => {
                                 const url = p.job?.url;
                                 if (!url) return;
-                                // 隐身模式下走隐身浏览器打开（带登录态，免重复登录）；
-                                // 查看是用户主动行为 → 窗口可见（camoufoxView 内部 background=false）。
+                                // 按当前引擎打开（2026-12-10 reopen 统一判据 viewChannelFor）：
+                                // stealth 直连 camoufoxView（IPC 通道，本页无需容器，失败只提示不换引擎）；
+                                // webview/cloak 经一次性跨页请求由工作台在对应引擎开新标签。
                                 const cfg = useSettingsStore.getState().config;
-                                if (cfg.camoufox?.enabled && cfg.engineMode === 'camoufox') {
+                                if (viewChannelFor(cfg) === 'stealth') {
                                   void camoufoxView(url, String(p.job?.platform || 'boss'), cfg.camoufox?.os)
-                                    .then((r) => { if (!r.ok) message.warning(r.error || '隐身查看失败，已不打开'); });
+                                    .then((r) => { if (!r.ok) message.warning(`隐身查看失败（${r.error || '未知原因'}）`); });
                                   return;
                                 }
-                                electronApi.external.open(url);
+                                useAppStore.getState().requestJobView({
+                                  url,
+                                  title: String(p.job?.title || ''),
+                                  platform: (p.job?.platform || 'boss') as JobPlatform,
+                                });
                               }}
                               style={{ borderRadius: 6 }}
                             >
@@ -774,6 +843,30 @@ export default function AutoChat() {
                 <div className="setting-row__desc">常驻 BOSS 会话页扫描全部 HR 会话，有新消息即结合聊天记录自动回复（不占用当日投递上限）</div>
               </div>
               <div className="setting-row__control" data-agent-protected><Switch checked={watchRunning} onChange={(v) => { void handleToggleWatch(v); }} /></div>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-row__main">
+                <div className="setting-row__label" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <MessageOutlined style={{ color: 'var(--brand)' }} />
+                  HR 回复自动跟聊
+                </div>
+                <div className="setting-row__desc">
+                  开：HR 回复由 AI 自动生成并发送（上面的「AI 跟聊监听」也依赖它）；
+                  关：只自动发初次招呼语，HR 的回复通过系统提醒通知你、由你手动处理
+                </div>
+              </div>
+              <div className="setting-row__control" data-agent-protected>
+                <Switch
+                  checked={config.hrAutoReply !== false}
+                  onChange={(v) => {
+                    setConfig({ hrAutoReply: v });
+                    // 关开关即停在跑的跟聊监听（2026-12-10 reopen）：监听的本职是自动回复，
+                    // 开关关闭后留着它只会空转占会话页。已提交给底层的在途发送无法撤回（诚实边界）。
+                    if (!v && useAutoChatStore.getState().watchRunning) setWatch(false);
+                  }}
+                />
+              </div>
             </div>
 
             {/* 图片简历 2x2 缩略图网格 */}

@@ -87,7 +87,10 @@ export function applyChatOutcome(run: EngineRun, itemId: string, outcome: ChatJo
 /** 后台自动沟通负责的岗位状态（与工作台「一键投递」分工，避免争抢）：
  *  - approved（已批准待投递）：本后台负责发打招呼语；
  *  - opened（工作台「点击立即沟通」仅打开聊天窗、未发打招呼语）：本后台完成打招呼语的发送；
- *  - approved_queue（投递中）归工作台「一键投递」引擎所有，本后台不处理；
+ *  - approved_queue（投递中）归工作台「一键投递」引擎所有，本后台默认不处理；
+ *    例外：定时投递 scope（consumeQueue=true，2026-12-10 reopen）允许本轮消费已入队岗位——
+ *    现场 259 个 approved_queue 岗位在定时触发后 0/0 空转（「沟通又卡住了」），
+ *    工作台引擎未运行时这批岗位没有任何执行方。
  *  - pending（待确认）未批准，本后台不自动投递。
  */
 const BATCH_ELIGIBLE = ['approved', 'opened'];
@@ -310,6 +313,17 @@ async function aiReplyAndSend(args: {
     });
     recordEvent('unreplied', reply.source || 'local', { reason: reply.unavailableReason });
     return { outcome: 'unavailable' };
+  }
+  // 发送边界（2026-12-10 reopen）：生成等待可达数分钟，期间用户关掉「HR 回复自动跟聊」→
+  // 已生成的回复不再发送（不写指纹、不改岗位状态，岗位随批量继续；后续 HR 回复手动处理）。
+  if (useSettingsStore.getState().config.hrAutoReply === false) {
+    addChatLog({
+      level: 'warn', stage: 'ai_reply', jobId, jobTitle: title, company,
+      msg: '生成期间已关闭「HR 回复自动跟聊」，本轮回复未发送（HR 回复请手动处理）',
+      errorDetail: hrPreview,
+    });
+    recordEvent('invalidated', reply.source || 'local', { reason: 'auto_reply_off' });
+    return { outcome: 'none' };
   }
   // 用户停止：生成等待可达数分钟（外部接管），生成之后、任何后续分支之前检查原运行（F51）
   if (currentRun !== run || run.cancelRequested) {
@@ -639,7 +653,37 @@ async function chatJob(item: PendingItem, run: EngineRun): Promise<ChatJobOutcom
 
     // HR 已发来消息 →「AI 跟聊」（对齐 AI-BossJob aiReply + 觅星小臣多轮决策）：
     // 带完整聊天记录生成结构化回复并以回复文本发送。仅 BOSS 聊天链路支持。
-    if (platform === 'boss' && result.needsReply) {
+    // hrAutoReply=false（2026-12-10 reopen 修正语义）：HR 已有真实回复 → 转人工收口。
+    // Python /chat 命中 needsReply（code 700）时**未发送任何消息**——这里既不进 AI 生成/重试，
+    // 也不补发招呼语（会话里已有 HR 真实消息，强塞初次招呼语违背「后续 HR 再回我手动回」）：
+    // 岗位收口 skipped 并提醒用户到会话手动处理，批量继续下一岗位。
+    // 判定读当前配置而非入口快照：开关刚关掉的那一轮也要按关闭处理。
+    if (platform === 'boss' && result.needsReply && useSettingsStore.getState().config.hrAutoReply === false) {
+      const hrMessage = String(result.hrLastMessage || '').trim();
+      updatePending(item.id, {
+        status: 'skipped',
+        error: 'HR 已回复：按设置不自动跟聊，请在会话中手动处理',
+        retryable: false,
+      });
+      const hrName = String(item.job?.recruiterName || '').trim();
+      notifyHrReply({
+        convKey: hrReplyConvKey(hrName, company),
+        conversation: hrName || company,
+        jobTitle: title,
+        hrName,
+        hrMessage: hrMessage || '（新消息）',
+      });
+      addChatLog({
+        level: 'warn',
+        stage: 'ai_reply',
+        jobId,
+        jobTitle: title,
+        company,
+        msg: 'HR 已回复：按设置不自动跟聊，本岗转人工（请到会话中手动回复）',
+        errorDetail: hrMessage ? `HR 消息：${hrMessage.slice(0, 200)}` : '',
+      });
+      return 'continue';
+    } else if (platform === 'boss' && result.needsReply) {
       const hrMessage = String(result.hrLastMessage || '').trim();
       // 已收口（HR 曾明确拒绝）或已回复过这条消息 → 不再重复生成/发送
       const curNow = useDataStore.getState().pending.find((x) => x.id === item.id);
@@ -888,6 +932,10 @@ async function watchCycle(run: WatchRun): Promise<void> {
   const cfg = useSettingsStore.getState().config;
   if (isLockedOut(cfg)) return;                 // 冷却期：本轮不巡检
   if (!platformEnabled(cfg, 'boss')) return;
+  // hrAutoReply=false（QA 🔴-1，2026-12-10）：监听的本职是自动回复，总开关关闭后本轮直接跳过。
+  // 必须在循环内每轮重查——UI 关闭会顺手 setWatch(false)，但 patchConfig / 备份恢复等写路径
+  // 不会停掉已在跑的监听；关掉的开关要让监听立即哑火（零巡检零外发），重开下一轮即恢复。
+  if (cfg.hrAutoReply === false) return;
 
   const { addChatLog, addLog } = useRuntimeLogsStore.getState();
   const scan = await camoufoxChatWatch('scan', { os: cfg.camoufox?.os });
@@ -1194,10 +1242,21 @@ function watchLoop(run: WatchRun): void {
 export interface AutoChatScope {
   platforms?: JobPlatform[];
   maxCount?: number;
+  /**
+   * 定时投递专用（2026-12-10 reopen）：同时消费工作台已入队的 approved_queue 岗位。
+   * 定时运行**跑完本轮可执行岗位即结束**（队列耗尽/达上限/只剩延迟重试），不进入空闲轮询；
+   * 手动启动（无 scope / consumeQueue=false）维持长驻语义：只吃 approved/opened，空闲等待新批准。
+   */
+  consumeQueue?: boolean;
 }
 
 interface AutoChatState {
   chatRunning: boolean;
+  /**
+   * 手动批量的空闲等待态（队列已处理完、保持运行等新批准）：标题栏/状态条据此显示
+   * 「等待已批准岗位」而不是误导性的「正在自动沟通」（2026-12-10 reopen）。
+   */
+  chatIdle: boolean;
   /** 「AI 跟聊监听」是否运行中（常驻后台，持续跟进 HR 回复） */
   watchRunning: boolean;
   activeChatId: string | null;
@@ -1225,6 +1284,7 @@ interface AutoChatState {
 
 export const useAutoChatStore = create<AutoChatState>((set) => ({
   chatRunning: false,
+  chatIdle: false,
   watchRunning: false,
   activeChatId: null,
   watchActiveId: null,
@@ -1247,7 +1307,7 @@ export const useAutoChatStore = create<AutoChatState>((set) => ({
     // 注意：批次休息计数**不再随本轮重置** —— 它是跨引擎的账号级累计，只在真正休息完成后归零，
     // 否则任一引擎起跑都会把另一引擎的累计清零（原「每轮重置」在双引擎并行下必然互相踩）。
     sharedPacer(cfg.maxActionsPerMinute);
-    set({ chatRunning: true, activeChatId: null, progress: { index: 0, total: 0 } });
+    set({ chatRunning: true, chatIdle: false, activeChatId: null, progress: { index: 0, total: 0 } });
     // 范围描述（定时任务触发时为任务 scope；手动启动无 scope → 全平台不限量）
     const scopeText = (() => {
       const parts: string[] = [];
@@ -1269,42 +1329,69 @@ export const useAutoChatStore = create<AutoChatState>((set) => ({
         while (currentRun === run) {
           const data = useDataStore.getState();
           const loopCfg = useSettingsStore.getState().config;
+          // 单轮上限前置（2026-12-10 reopen，S5）：达到即收口结束。原实现排在候选选择与空队列
+          // 分支之后——队列暂空时先进入空闲轮询，永远触不到上限判断（现场「上限 40 条」的定时
+          // 任务 0/0 空转的直接原因之一）。
+          if (scope?.maxCount && scope.maxCount > 0 && sentCount >= scope.maxCount) {
+            useRuntimeLogsStore.getState().addChatLog({
+              level: 'warn',
+              stage: 'system',
+              msg: `⏱ 本次投递已达设定上限（${scope.maxCount} 条），本次任务结束（下个触发时刻会再次启动）。`,
+            });
+            break;
+          }
           // 多平台串行消费：
-          //   1) 候选 = 待沟通(approved/opened) 且未被取走/占锁 且「平台仍启用」的岗位；
+          //   1) 候选 = 待沟通(approved/opened；定时 consumeQueue 再加 approved_queue) 且未被
+          //      取走/占锁 且「平台仍启用」的岗位；
           //   2) 从候选中选出「设置优先级最高（数字最小）」的平台组——先跑完该平台全部任务
           //      （含已打开沟通窗待补发 opened），该平台无剩余可沟通岗位后才切换到下一优先级平台。
           // 已停用平台（platforms[p].enabled=false）的岗位不进入自动沟通，等待用户重新启用。
           const pfKey = (p: PendingItem) =>
             platformPriority(loopCfg, String(p.job?.platform || 'boss') as 'boss' | 'liepin' | 'zhaopin' | 'job51');
-          const allEligible = rerankPending(data.pending, loopCfg).filter(
+          const eligibleStatuses: string[] = scope?.consumeQueue
+            ? [...BATCH_ELIGIBLE, 'approved_queue']
+            : BATCH_ELIGIBLE;
+          const basePool = rerankPending(data.pending, loopCfg).filter(
             (p: PendingItem) =>
-              BATCH_ELIGIBLE.includes(p.status) &&
+              eligibleStatuses.includes(p.status) &&
               // HR 已明确拒绝（AI 跟聊判定）的会话不再投递
               !p.hrRejectedAt &&
               !run.processedIds.has(p.id) &&
-              // 外部不可用/作废的延迟重试：未到期时排除，到期后自动重新纳入（F42）
-              (run.retryAfter.get(p.id) ?? 0) <= Date.now() &&
               !isDeliveryClaimed(p.id, String(p.job?.platform || 'boss')) &&
               platformEnabled(loopCfg, String(p.job?.platform || 'boss') as 'boss' | 'liepin' | 'zhaopin' | 'job51') &&
               // 定时投递 scope：仅处理本次任务圈定的平台（空/缺省 = 全部已启用平台）
               (!scope?.platforms?.length ||
                 scope.platforms.includes((p.job?.platform || 'boss') as JobPlatform))
           );
+          // 外部不可用/作废的延迟重试：未到期时排除（F42），到期后自动重新纳入
+          const deferred = basePool.filter((p: PendingItem) => (run.retryAfter.get(p.id) ?? 0) > Date.now());
+          const allEligible = basePool.filter((p: PendingItem) => (run.retryAfter.get(p.id) ?? 0) <= Date.now());
 
-          // 队列暂空 → 后台轮询，等待工作台新批准岗位
+          // 队列暂空：
+          //  · 定时运行（consumeQueue）→ 本轮已处理完，记录结果并结束（不留空转的「运行中」）；
+          //  · 手动长驻模式 → 后台轮询，等待工作台新批准岗位（如实展示「等待已批准岗位」）。
           if (allEligible.length === 0) {
+            if (scope?.consumeQueue) {
+              useRuntimeLogsStore.getState().addChatLog({
+                level: sentCount > 0 ? 'success' : 'info',
+                stage: 'system',
+                msg: `🏁 定时投递本轮队列已处理完：成功沟通 ${sentCount} 个岗位${deferred.length ? `（另有 ${deferred.length} 个岗位在延迟重试中，本轮结束）` : ''}。`,
+              });
+              break;
+            }
             if (!greeted) {
               greeted = true;
               useRuntimeLogsStore.getState().addChatLog({
                 level: 'info',
                 stage: 'system',
-                msg: '👀 当前后台队列已处理完。任务保持运行，工作台新批准的岗位会自动进入沟通队列。',
+                msg: '👀 当前后台队列已处理完。任务保持运行，等待工作台新批准的岗位自动加入沟通队列。',
               });
             }
-            set({ progress: { index: run.processedIds.size, total: run.processedIds.size } });
+            set({ activeChatId: null, chatIdle: true, progress: { index: run.processedIds.size, total: run.processedIds.size } });
             await sleep(IDLE_POLL_MS);
             continue;
           }
+          set({ chatIdle: false }); // 有可执行岗位，不再是空闲等待
           // 平台硬串行：仅取最优先平台组；该组清空后（switch）下一轮自然轮到次优平台。
           const topPfKey = Math.min(...allEligible.map(pfKey));
           const eligible = allEligible.filter((p) => pfKey(p) === topPfKey);
@@ -1336,15 +1423,6 @@ export const useAutoChatStore = create<AutoChatState>((set) => ({
               }
               break;
             }
-          }
-          // 单轮上限（定时投递任务限定）：成功沟通达到 scope.maxCount 即结束本次运行
-          if (scope?.maxCount && scope.maxCount > 0 && sentCount >= scope.maxCount) {
-            useRuntimeLogsStore.getState().addChatLog({
-              level: 'warn',
-              stage: 'system',
-              msg: `⏱ 本次投递已达设定上限（${scope.maxCount} 条），本次任务结束（下个触发时刻会再次启动）。`,
-            });
-            break;
           }
 
 
@@ -1403,9 +1481,11 @@ export const useAutoChatStore = create<AutoChatState>((set) => ({
         // 避免 stop()→start() 或旧运行回写串台；token 单调递增，旧 run 的引用必然失配。
         if (currentRun === run) {
           currentRun = null;
-          set({ activeChatId: null, chatRunning: false, progress: { index: 0, total: 0 } });
+          set({ activeChatId: null, chatRunning: false, chatIdle: false, progress: { index: 0, total: 0 } });
           useDataStore.getState().recomputeStats();
-          if (!stopAll) {
+          // 定时运行（consumeQueue）的各结束分支都已在循环内留过收口日志（本轮处理完/达上限/
+          // 冷却中止），finally 只补手动长驻运行的总结，避免一次结束打两条「🏁」（QA 🟡-2）。
+          if (!stopAll && !scope?.consumeQueue) {
             useRuntimeLogsStore.getState().addChatLog({
               level: sentCount > 0 ? 'success' : 'info',
               stage: 'system',
@@ -1439,7 +1519,7 @@ export const useAutoChatStore = create<AutoChatState>((set) => ({
     }
     const run: EngineRun = { token: ++nextRunToken, processedIds: new Set<string>(), cancelRequested: false, retryAfter: new Map() };
     currentRun = run;
-    set({ chatRunning: true, activeChatId: item.id, progress: { index: 0, total: 1 } });
+    set({ chatRunning: true, chatIdle: false, activeChatId: item.id, progress: { index: 0, total: 1 } });
     void (async () => {
       try {
         // 账号级节流：单条发送与批量发送共用同一 sharedPacer 与同一「连续投递计数」
@@ -1462,15 +1542,25 @@ export const useAutoChatStore = create<AutoChatState>((set) => ({
       } finally {
         if (currentRun === run) {
           currentRun = null;
-          set({ activeChatId: null, chatRunning: false, progress: { index: 0, total: 0 } });
+          set({ activeChatId: null, chatRunning: false, chatIdle: false, progress: { index: 0, total: 0 } });
           useDataStore.getState().recomputeStats();
         }
       }
     })();
   },
 
-  setWatch: (on: boolean) => {
+  setWatch: (on) => {
     if (on) {
+      // hrAutoReply=false（2026-12-10 reopen）：监听的本职就是自动回复，总开关关闭时拒绝启动。
+      // 覆盖 UI 外入口（控制桥 / 状态恢复等）；UI 侧提示见 AutoChat.handleToggleWatch。
+      if (useSettingsStore.getState().config.hrAutoReply === false) {
+        useRuntimeLogsStore.getState().addChatLog({
+          level: 'warn',
+          stage: 'system',
+          msg: '已关闭「HR 回复自动跟聊」：跟聊监听不会自动回复，拒绝启动（HR 回复请手动处理；要启用请先打开「HR 回复自动跟聊」开关）',
+        });
+        return;
+      }
       if (currentWatch || useAutoChatStore.getState().watchRunning) return;
       watchSeq += 1;
       const run: WatchRun = { token: ++nextRunToken, seq: watchSeq, cancelRequested: false };
@@ -1504,7 +1594,7 @@ export const useAutoChatStore = create<AutoChatState>((set) => ({
       currentWatch = null;
       void camoufoxChatWatch('stop').catch(() => undefined);
     }
-    set({ chatRunning: false, watchRunning: false, activeChatId: null, watchActiveId: null, progress: { index: 0, total: 0 } });
+    set({ chatRunning: false, chatIdle: false, watchRunning: false, activeChatId: null, watchActiveId: null, progress: { index: 0, total: 0 } });
     useRuntimeLogsStore.getState().addChatLog({
       level: 'warn',
       stage: 'system',

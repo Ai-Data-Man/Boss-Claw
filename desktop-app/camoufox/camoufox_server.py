@@ -53,6 +53,9 @@ from platforms.common import (
     load_identity, cookie_file, detect_kernel, PLATFORMS, background_mode_default, minimize_platform_windows, set_background_mode,
 )
 import platforms as platform_mods
+# 查看会话（/view，2026-12-10 reopen）：会话与请求分离——请求打开到页面就绪即返回，
+# 窗口由 view_sessions 按平台常驻持有（复用/关窗清理/teardown 统一收口见该模块头注释）。
+import view_sessions
 # BOSS 隐身通道的「基础求职条件」翻译层（issue #7 第五节）：
 # 与 platform_mods 内部同一份实现，码值口径与 src/lib/bossclaw/searchUrl.ts 逐字一致。
 from platforms.filters import build_filter_params, summarize_applied
@@ -2497,38 +2500,23 @@ class CamoufoxHandler(BaseHTTPRequestHandler):
 
             if parsed.path == '/logout':
                 _release_watch_before_clear(platform)
+                view_sessions.view_teardown(platform)
                 clear_session(platform)
                 return self._send(200, {"ok": True, "loggedIn": False})
 
-            # 隐身查看岗位（2026-12-09）：用隐身浏览器的登录态打开任意岗位/页面 URL。
-            # 动机：「打开岗位」原走系统浏览器（无隐身 Cookie → 要求重复登录）。
-            # 用户主动查看 → 窗口必须可见（background=False，不受后台化开关影响）。
-            # 与自动动作共用 profile：占用时 open_browser 自动降级一次性 profile（Cookie 仍注入）。
+            # 隐身查看岗位（2026-12-09 引入；2026-12-10 reopen 改会话式）：
+            # 用隐身浏览器的登录态打开任意岗位/页面 URL，**打开到页面就绪即返回**——
+            # 原实现阻塞至用户关窗（230s 兜底），渲染层 global in-flight 键把同平台第二次
+            # 查看当重复操作拒绝 → 调用方回落系统浏览器（「查看详情只生效一次」的根因）。
+            # 窗口由 view_sessions 按平台常驻持有：同 URL 复用、不同 URL 各自开页、
+            # 用户关窗由 close 事件清理；logout/clear/退出统一 teardown 释放 profile。
             if parsed.path == '/view':
                 url = str(body.get('url') or '').strip()
                 if not url.startswith(('http://', 'https://')):
                     return self._send(400, {"ok": False, "error": "缺少合法 url"})
                 os_name = body.get('os') or None
-                try:
-                    with open_browser(os_name=os_name, headless=False, platform=platform, background=False) as vpage:
-                        cookies = load_cookies(platform)
-                        if cookies:
-                            try:
-                                vpage.context.add_cookies(cookies)
-                            except Exception as e:
-                                log('⚠️', f'[{platform}] view 注入 Cookie 失败：{e}')
-                        vpage.goto(url, wait_until="domcontentloaded", timeout=30000)
-                        # 等用户看完自行关窗（窗口关闭 → page.is_closed）；兜底自动关须早于
-                        # 渲染层 fetch 的 240s 超时（否则渲染层已放弃、窗口还锁着 profile）。
-                        deadline = time.time() + 230
-                        while time.time() < deadline and not vpage.is_closed():
-                            time.sleep(1.0)
-                        result = {"ok": True, "viewed": True,
-                                  "closed": vpage.is_closed(),
-                                  "message": "查看结束（窗口已关闭或到达 5 分钟上限）"}
-                    return self._send(200, result)
-                except Exception as e:
-                    return self._send(200, {"ok": False, "error": f'隐身查看失败：{str(e)[:120]}'})
+                result = view_sessions.view_open(platform, os_name, url, timeout=45.0)
+                return self._send(200, result)
 
             # 常驻「AI 跟聊」会话监听：start / scan / open / send / stop / status
             # 命令在单线程执行器内串行执行（Playwright 线程亲和）；浏览器操作较慢，给足超时。
@@ -2541,6 +2529,8 @@ class CamoufoxHandler(BaseHTTPRequestHandler):
 
             if parsed.path == '/clear':
                 _release_watch_before_clear(platform)
+                # 查看会话同样持有平台持久 profile：不先关会目录被占用、Cookie 会被回写覆盖
+                view_sessions.view_teardown(platform)
                 clear_session(platform)
                 return self._send(200, {"ok": True})
 
@@ -2704,6 +2694,12 @@ def main():
         server.serve_forever()
     except KeyboardInterrupt:
         server.shutdown()
+    finally:
+        # 退出统一释放查看会话（持有持久 profile，不关会留下目录锁与残留进程窗口）
+        try:
+            view_sessions.view_teardown(timeout=10.0)
+        except Exception:
+            pass
 
 
 if __name__ == '__main__':

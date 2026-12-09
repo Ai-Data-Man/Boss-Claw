@@ -389,15 +389,18 @@ export default function App() {
 }
 
 /** 常驻协调侧边栏底部「当前动作」：后台自动沟通运行时上报，停止时清除。
- * 订阅 autoAssist 作为重跑触发器——工作台停止后若自动沟通仍在跑则恢复其文本。 */
+ * 订阅 autoAssist 作为重跑触发器——工作台停止后若自动沟通仍在跑则恢复其文本。
+ * 空闲等待（chatIdle）如实显示「等待已批准岗位」——长驻模式下显示「正在自动沟通」
+ * 会让用户以为有岗位在沟通（2026-12-10 reopen 的「卡住」观感来源之一）。 */
 function ActionReporter() {
   const chatRunning = useAutoChatStore((s) => s.chatRunning);
+  const chatIdle = useAutoChatStore((s) => s.chatIdle);
   const autoAssist = useAppStore((s) => s.autoAssist);
   const setCurrentAction = useAppStore((s) => s.setCurrentAction);
   const clearCurrentAction = useAppStore((s) => s.clearCurrentAction);
   useEffect(() => {
-    if (chatRunning) setCurrentAction('autochat', '正在自动沟通');
+    if (chatRunning) setCurrentAction('autochat', chatIdle ? '等待已批准岗位（后台运行）' : '正在自动沟通');
     else clearCurrentAction('autochat');
-  }, [chatRunning, autoAssist, setCurrentAction, clearCurrentAction]);
+  }, [chatRunning, chatIdle, autoAssist, setCurrentAction, clearCurrentAction]);
   return null;
 }

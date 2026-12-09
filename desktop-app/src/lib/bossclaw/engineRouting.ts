@@ -18,3 +18,20 @@ export function shouldPreferStealthChannel(config: Pick<AppConfig, 'engineMode' 
   if (!cfx?.enabled) return false;
   return Boolean(cfx.prefer) || config?.engineMode === 'camoufox';
 }
+
+/**
+ * 「查看岗位」走哪条引擎通道（2026-12-10 reopen）——与投递判据**分开**：
+ * 查看是只读动作，没有「投递优先隐身」的历史包袱，语义就是「跟当前设定的引擎走」。
+ *   · engineMode='camoufox'（用户显式切引擎）→ stealth（Camoufox 查看会话，免登录）；
+ *   · engineMode='cloak' → cloak（工作台 CloakView 新标签）；
+ *   · camoufox.enabled && prefer（遗留偏好开关）→ stealth；
+ *   · 其余 → webview（工作台内置浏览器新标签）。
+ * stealth 的显式 engineMode 不再看 enabled（用户已切引擎，「未就绪」要如实报错而不是静默换引擎）。
+ */
+export type ViewChannel = 'stealth' | 'cloak' | 'webview';
+export function viewChannelFor(config: Pick<AppConfig, 'engineMode' | 'camoufox'> | null | undefined): ViewChannel {
+  if (config?.engineMode === 'camoufox') return 'stealth';
+  if (config?.engineMode === 'cloak') return 'cloak';
+  if (config?.camoufox?.enabled && config.camoufox.prefer) return 'stealth';
+  return 'webview';
+}

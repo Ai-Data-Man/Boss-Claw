@@ -29,8 +29,8 @@ export function scoreChip(score: number | undefined): { cls: string; text: strin
 export const JOB_ACTION_TIPS = {
   /** 工作台：内置浏览器新标签打开岗位详情 */
   openInApp: '在内置浏览器新标签页打开该岗位详情，可核对 JD 原文',
-  /** 任务进度：交给系统默认浏览器打开 */
-  openExternal: '在系统默认浏览器打开该岗位详情页',
+  /** 任务进度：按当前设定的引擎打开（隐身引擎免登录；webview/Cloak 在工作台对应引擎开新标签） */
+  openExternal: '按当前引擎打开岗位详情页（隐身引擎下免登录查看）',
   /** 模拟面试：带入该岗位 JD 与公司信息去练习，不会真的联系 HR */
   mockInterview: '进入模拟面试：自动带入该岗位的 JD 与公司信息，按该岗位出题练习（不会联系 HR、不影响投递）',
   ignore: '标记为已忽略并从列表隐藏，可在「显示已忽略/跳过」中查看并重试',
