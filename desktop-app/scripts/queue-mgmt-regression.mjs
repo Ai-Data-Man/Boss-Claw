@@ -153,6 +153,12 @@ try {
   ok('F3 camoufoxView（background=false 恒可见）', /export function camoufoxView\(/.test(camoufoxTs) && /camoufoxCall\('view', \{ url, platform, os: os \|\| undefined, background: false \}\)/.test(camoufoxTs));
   ok('F3 AutoChat 打开岗位：camoufox 模式走隐身查看', /cfg\.camoufox\?\.enabled && cfg\.engineMode === 'camoufox'/.test(codeOnly(readFileSync(join(root, 'src', 'pages', 'AutoChat.tsx'), 'utf8'))) && /camoufoxView\(url, String\(p\.job\?\.platform \|\| 'boss'\)/.test(readFileSync(join(root, 'src', 'pages', 'AutoChat.tsx'), 'utf8')));
   ok('F4 非 BOSS already 短路 → opened（先于成功分支，不占配额）', /pf !== 'boss' && \/-already\$\/\.test\(String\(result\.method \|\| ''\)\)/.test(wb) && wb.indexOf("-already$/.test(String(result.method") < wb.indexOf('if (result.ok && result.sent)'));
+  // ===== F6 批量沟通入口（2026-12-09 S13）：零已批准但有待确认时不再死禁用 =====
+  const acFull = readFileSync(join(root, 'src', 'pages', 'AutoChat.tsx'), 'utf8');
+  ok('F6 按钮判据：已批准与可批准待确认双空才禁用', acFull.includes('disabled={queueCount === 0 && approvableCount === 0}'));
+  ok('F6 空队列+有待确认 → 确认框「批准全部并开始」（显式批准，不静默外发）', acFull.includes('批准全部并开始') && acFull.includes('待确认岗位均无求职招呼语'));
+  ok('F6 批准走 approved 态（自动沟通引擎只消费 approved/opened，approved_queue 会掉队）', /status: 'approved' as const, approvedAt: Date\.now\(\)/.test(acFull));
+  ok('F6 无招呼语拦截后仍 start()（批准生效即开跑，缺招呼语者留待确认）', acFull.includes('个岗位缺少招呼语，未入队（留在「待确认」）`);') && /未入队（留在「待确认」）`\);\s*\n\s*start\(\);/.test(acFull));
 
   // ===== E 已安装产物核对（存在时）：A2 在途守卫文案为新代码独有锚点 =====
   const installedAsar = process.env.BOSSCLAW_INSTALLED_ASAR
