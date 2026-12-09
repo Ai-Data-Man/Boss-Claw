@@ -3,13 +3,11 @@
 // 目的：让外部进程（如 bossclaw-mcp）能够读取运行中的实时状态并执行**白名单**动作，
 // 而不需要把整个应用改成可远程调用的形态。
 //
-// 安全设计（默认关闭，必须显式开启）：
-//   1) 仅以下任一方式开启；均未提供时完全不启动（打包版/普通 `electron .` 保持关闭）：
-//        · 环境变量 BOSSCLAW_CONTROL=1
-//        · 命令行开关 --control-bridge（本地启动脚本 start-bossclaw.cmd 默认带上，
-//          --no-agent 可关闭）—— 走参数而非环境变量，因为启动脚本经快捷方式拉起 electron，
-//          环境变量继承不如参数可靠
-//      显式关闭（BOSSCLAW_CONTROL=0 / --no-control-bridge）优先。
+// 安全设计（默认开启，2026-12-09 起随应用自启；可显式关闭）：
+//   1) 默认即启动——用户单机自用，外部 agent / MCP 依赖桥读状态，手动双击启动
+//      也应可用（此前要靠 start-bossclaw.cmd 传参，忘了就"桥不可达"）。
+//      显式关闭优先：BOSSCLAW_CONTROL=0 或 --no-control-bridge。
+//        · 显式开启的旧通道保留（BOSSCLAW_CONTROL=1 / --control-bridge），行为不变。
 //   2) 只监听 127.0.0.1，端口默认 17650（可用 BOSSCLAW_CONTROL_PORT 覆盖；被占用自动 +1…+9）。
 //   3) 除 /health 外全部要求 `x-bossclaw-token` 头；token 随机生成并写入
 //      <userData>/control-bridge.json（仅本机用户可读）。
@@ -79,7 +77,8 @@ function resolveEnablement() {
   if (envOff) return { enabled: false, via: '环境变量显式关闭（BOSSCLAW_CONTROL=0）', hardDisabled: true };
   if (flagOn) return { enabled: true, via: 'CLI 开关 --control-bridge', hardDisabled: false };
   if (envOn) return { enabled: true, via: '环境变量 BOSSCLAW_CONTROL', hardDisabled: false };
-  return { enabled: false, via: '未开启（默认关闭）', hardDisabled: false };
+  // 2026-12-09 起默认开启（用户定盘：应用自启自动带桥；单机自用 + 仅 127.0.0.1 + token 校验）
+  return { enabled: true, via: '默认开启（BOSSCLAW_CONTROL=0 / --no-control-bridge 可关）', hardDisabled: false };
 }
 
 function b64(v) {

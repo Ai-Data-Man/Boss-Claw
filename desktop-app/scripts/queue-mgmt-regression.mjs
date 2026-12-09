@@ -160,6 +160,11 @@ try {
   ok('F6 批准走 approved 态（自动沟通引擎只消费 approved/opened，approved_queue 会掉队）', /status: 'approved' as const, approvedAt: Date\.now\(\)/.test(acFull));
   ok('F6 无招呼语拦截后仍 start()（批准生效即开跑，缺招呼语者留待确认）', acFull.includes('个岗位缺少招呼语，未入队（留在「待确认」）`);') && /未入队（留在「待确认」）`\);\s*\n\s*start\(\);/.test(acFull));
 
+  // ===== G 工作台「打开」入口跟随引擎（2026-12-09 S14：四处硬编码 openInNewTab(job.url) 不跟引擎）=====
+  ok('G1 四处打开入口统一 openJobByEngine（源码无 openInNewTab(p.job.url / activeItem.job.url 直连）', !/openInNewTab\((p|activeItem)\.job\.url/.test(wb) && (wb.match(/openJobByEngine\(/g) || []).length >= 4);
+  ok('G2 openJobByEngine 判据复用 stealth 权威 + 走 camoufoxView', /const openJobByEngine = useCallback[\s\S]{0,700}shouldPreferStealthChannel\(cfg\)[\s\S]{0,300}camoufoxView\(/.test(wb));
+  ok('G3 隐身查看失败回落 webview（可用性优先）', wb.includes('改用内置浏览器打开'));
+
   // ===== E 已安装产物核对（存在时）：A2 在途守卫文案为新代码独有锚点 =====
   const installedAsar = process.env.BOSSCLAW_INSTALLED_ASAR
     || (process.platform === 'win32' && process.env.LOCALAPPDATA

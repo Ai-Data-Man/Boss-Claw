@@ -69,7 +69,7 @@ import { sharedPacer, markDelivered, resetDeliveredSinceRest } from '@/lib/bossc
 // 操作时间戳是**服务端可见的账号级长期统计**，指纹补丁掩盖不了「24 小时无睡眠」「连续上百次不中断」
 import { isWithinActiveWindow, nextActiveStartMs, formatActiveWindow, batchRestDelayMs } from '@/lib/bossclaw/activityWindow';
 import { resolveCityCode, loadBossCityCodes } from '@/lib/bossclaw/searchUrl';
-import { camoufoxSearch, camoufoxSend, camoufoxStatus, isCamoufoxStopCode, isCamoufoxEnvCode, type CamoufoxJob } from '@/lib/bossclaw/camoufox';
+import { camoufoxSearch, camoufoxSend, camoufoxStatus, camoufoxView, isCamoufoxStopCode, isCamoufoxEnvCode, type CamoufoxJob } from '@/lib/bossclaw/camoufox';
 import { shouldPreferStealthChannel } from '@/lib/bossclaw/engineRouting';
 import { claimDelivery, isDeliveryClaimed, releaseDelivery } from '@/lib/bossclaw/deliveryLock';
 import type { JobMeta, PendingItem, TaskRun, TaskStage } from '@/lib/bossclaw/types';
@@ -1194,6 +1194,27 @@ export default function Workbench() {
       return false;
     }
   }, [addPendingItem, addLog, addSkipLogOnce, flushLastSkipLog]);
+
+  // ===== 岗位「打开」入口跟随引擎设定（2026-12-09，spec 见任务档案）=====
+  // 四处调用点（活动任务「打开岗位」/ 待确认 / 已入队 / 终态卡「打开」）统一走此出口：
+  // stealth（camoufox.enabled 且 prefer ∥ engineMode=camoufox）→ 隐身浏览器查看（免登录）；
+  // 否则内置 webview 新标签（默认引擎，不弹系统浏览器）。查看失败回落 webview（可用性优先）。
+  const openJobByEngine = useCallback((job?: JobMeta) => {
+    const url = String(job?.url || '').trim();
+    if (!url) return;
+    const cfg = useSettingsStore.getState().config;
+    if (shouldPreferStealthChannel(cfg)) {
+      void camoufoxView(url, String(job?.platform || 'boss'), cfg.camoufox?.os)
+        .then((r) => {
+          if (!r.ok) {
+            message.warning(`隐身查看失败（${r.error || '未知原因'}），改用内置浏览器打开`);
+            webviewApi.current?.openInNewTab(url, job?.title);
+          }
+        });
+      return;
+    }
+    webviewApi.current?.openInNewTab(url, job?.title);
+  }, []);
 
   // 提取纯 encryptJobId（对齐旧 webview.cjs 口径）
   const extractEncryptJobId = useCallback((job: JobMeta): string => {
@@ -3269,7 +3290,7 @@ export default function Workbench() {
                 </div>
                 {activeItem.error && <div className="job-error">⚠ {activeItem.error}</div>}
                 <div className="delivery-task-actions delivery-task-actions--single" data-agent-protected>
-                  <Button size="small" icon={<EyeOutlined />} onClick={() => activeItem.job?.url && webviewApi.current?.openInNewTab(activeItem.job.url, activeItem.job?.title)}>打开岗位</Button>
+                  <Button size="small" icon={<EyeOutlined />} onClick={() => openJobByEngine(activeItem.job)}>打开岗位</Button>
                   <span className="action-spacer" />
                   <Button
                     size="small"
@@ -3522,7 +3543,7 @@ export default function Workbench() {
                             <Button size="small" type="primary" icon={<CheckOutlined />} onClick={() => onApprove(p.id)}>确认沟通</Button>
                           </div>
                           <div className="job-actions-left">
-                            <Tooltip title={JOB_ACTION_TIPS.openInApp}><Button size="small" icon={<EyeOutlined />} onClick={() => p.job?.url && webviewApi.current?.openInNewTab(p.job.url, p.job?.title)}>打开</Button></Tooltip>
+                            <Tooltip title={JOB_ACTION_TIPS.openInApp}><Button size="small" icon={<EyeOutlined />} onClick={() => openJobByEngine(p.job)}>打开</Button></Tooltip>
                             <Tooltip title={JOB_ACTION_TIPS.mockInterview}><Button size="small" onClick={openMockInterview}>面试</Button></Tooltip>
                             <Tooltip title={JOB_ACTION_TIPS.ignore}><Button size="small" onClick={() => onIgnore(p.id)}>忽略</Button></Tooltip>
                             {/* 待确认未进投递流程：按删除口径可随时删（确认走 Modal.confirm） */}
@@ -3539,7 +3560,7 @@ export default function Workbench() {
                             <Button size="small" icon={<UndoOutlined />} onClick={() => onRevert(p.id)}>撤回</Button>
                           </div>
                           <div className="job-actions-left">
-                            <Tooltip title={JOB_ACTION_TIPS.openInApp}><Button size="small" icon={<EyeOutlined />} onClick={() => p.job?.url && webviewApi.current?.openInNewTab(p.job.url, p.job?.title)}>打开</Button></Tooltip>
+                            <Tooltip title={JOB_ACTION_TIPS.openInApp}><Button size="small" icon={<EyeOutlined />} onClick={() => openJobByEngine(p.job)}>打开</Button></Tooltip>
                             <Tooltip title={JOB_ACTION_TIPS.mockInterview}><Button size="small" onClick={openMockInterview}>面试</Button></Tooltip>
                             <Tooltip title={JOB_ACTION_TIPS.ignore}><Button size="small" onClick={() => onIgnore(p.id)}>忽略</Button></Tooltip>
                           </div>
@@ -3558,7 +3579,7 @@ export default function Workbench() {
                             )}
                           </div>
                           <div className="job-actions-right">
-                            <Tooltip title={JOB_ACTION_TIPS.openInApp}><Button size="small" icon={<EyeOutlined />} onClick={() => p.job?.url && webviewApi.current?.openInNewTab(p.job.url, p.job?.title)}>打开</Button></Tooltip>
+                            <Tooltip title={JOB_ACTION_TIPS.openInApp}><Button size="small" icon={<EyeOutlined />} onClick={() => openJobByEngine(p.job)}>打开</Button></Tooltip>
                             <Tooltip title={JOB_ACTION_TIPS.mockInterview}><Button size="small" onClick={openMockInterview}>面试</Button></Tooltip>
                             {p.status === 'sent' ? (
                               // 已投递是终态：忽略/跳过对它无意义（此前两个按钮恒灰），替换为可用的「删除」
