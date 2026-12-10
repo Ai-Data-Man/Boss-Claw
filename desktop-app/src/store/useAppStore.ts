@@ -137,6 +137,14 @@ interface AppState {
   browserLoginRequest: { platform: JobPlatform; loginUrl: string } | null;
   requestBrowserLogin: (platform: JobPlatform, loginUrl: string) => void;
   clearBrowserLogin: () => void;
+  /**
+   * 无浏览器容器的页面（任务进度/自动沟通）请求在**当前引擎**打开岗位详情：
+   * stealth 由发起页直连 camoufoxView（IPC 通道，无需容器）；webview/cloak 走此一次性请求，
+   * 由常驻工作台在对应引擎新标签打开（消费后清空）。带 requestId——同岗连点也要重新触发。
+   */
+  pendingJobView: { url: string; title: string; platform: JobPlatform; requestId: number } | null;
+  requestJobView: (v: { url: string; title: string; platform: JobPlatform }) => void;
+  clearJobView: () => void;
   /** 工作台岗位卡片「面试」入口：带入岗位信息并跳转模拟面试页（消费后清空） */
   pendingMockInterview: PendingMockInterview | null;
   requestMockInterview: (job: Omit<PendingMockInterview, 'requestId'>) => void;
@@ -166,6 +174,9 @@ export const useAppStore = create<AppState>()(
         pendingMockInterview: null,
         requestMockInterview: (job) => set({ pendingMockInterview: { ...job, requestId: Date.now() } }),
         clearMockInterview: () => set({ pendingMockInterview: null }),
+        pendingJobView: null,
+        requestJobView: (v) => set({ pendingJobView: { ...v, requestId: Date.now() } }),
+        clearJobView: () => set({ pendingJobView: null }),
         requestBrowserLogin: (platform, loginUrl) => set({ browserLoginRequest: { platform, loginUrl } }),
         clearBrowserLogin: () => set({ browserLoginRequest: null }),
         setTheme: (t) => set({ theme: t }),

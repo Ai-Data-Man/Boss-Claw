@@ -4,13 +4,16 @@
 // 且星期匹配（空=每天）即触发，并按目标时刻去重（lastRunStamp 记录目标时刻 epoch）：
 //   ⚠️ 判据**只看容差窗口，不再额外要求「当前分钟 == 设定分钟」** —— 后者会让 90s 容差形同虚设：
 //   主线程被长任务/GC 阻塞跨过目标分钟、或笔记本休眠唤醒跨分钟时，触发会被静默丢弃且无留痕（见审查 #46）。
-//   deliver → useAutoChatStore.start(scope)（按条目平台范围/单轮上限，内部保留冷却/每日上限/
-//             首条验收/风控等安全守卫；引擎已在运行则跳过本次触发）
+//   deliver → review（人工确认）模式下只留痕不启动（自动发送必须全自动）；
+//             auto 模式 → useAutoChatStore.start(scope 含 consumeQueue，按条目平台范围/单轮上限，
+//             消费 approved/approved_queue/opened，跑完本轮即结束；冷却/每日上限/首条验收/风控等
+//             安全守卫在引擎内部保留；引擎已在运行则跳过本次触发）
 //   collect → useScheduleStore.setCollectRequest({platforms})（由常驻工作台组件按平台消费触发采集）
 //   backup  → 调本地备份写盘（无备份目录则跳过并记日志）
 import { useAutoChatStore } from '@/store/useAutoChatStore';
 import { useScheduleStore } from '@/store/useScheduleStore';
 import { useRuntimeLogsStore } from '@/store/useRuntimeLogsStore';
+import { useSettingsStore } from '@/store/useSettingsStore';
 import { getBackupDir, writeLocalBackup } from './localBackup';
 import { platformLabel } from './bossclaw/platforms';
 import type { ScheduleEntry } from '@/store/useScheduleStore';
@@ -61,11 +64,25 @@ function platformText(platforms?: JobPlatform[]): string {
  * 返回 true = **本次真的触发了动作**（用于决定是否记账 lastRunStamp）；false = 本次被跳过。
  * M-33：原实现无返回值，调用方无条件先写 lastRunStamp —— 被跳过（如已有批量沟通在跑）的当日定时投递
  * 会因「本目标时刻已记账」而不再重触发，日志却称「将于下一个触发时刻再次尝试」，属静默丢单。
+ * 导出供行为回归直接驱动（2026-12-10 reopen）：调度触发口径（review 门控 / consumeQueue）必须有
+ * 可独立断言的入口，不能只靠 15s tick 的集成行为。
  */
-async function fireAction(entry: ScheduleEntry): Promise<boolean> {
+export async function fireAction(entry: ScheduleEntry): Promise<boolean> {
   const store = useScheduleStore.getState();
   switch (entry.action) {
     case 'deliver': {
+      // review 模式门控（2026-12-10 reopen）：自动沟通的渲染层链路没有 executionMode 拦截
+      // （该门控只在控制桥 autochatStep/deliverySendNow），定时触发在「人工确认」模式下
+      // 原样起循环属静默自动外发。此处显式拒发留痕：不 start、不改用户模式；
+      // 返回 true（本目标时刻已处理，切全自动后下个触发时刻生效，不在容差窗内反复弹）。
+      if (useSettingsStore.getState().config.executionMode === 'review') {
+        useRuntimeLogsStore.getState().addChatLog({
+          level: 'warn',
+          stage: 'system',
+          msg: `⏰ 定时任务「${entry.name}」触发：当前为「人工确认」模式，未执行自动发送（切换全自动后下个触发时刻生效）。`,
+        });
+        return true;
+      }
       // 引擎为模块级单例，跨页后台运行；若已有批量沟通（含手动启动）在运行则跳过本次触发，
       // 避免两条 run 争抢岗位（start() 内部 busy 互斥也会静默丢弃，这里显式留痕）。
       if (useAutoChatStore.getState().chatRunning) {
@@ -77,14 +94,17 @@ async function fireAction(entry: ScheduleEntry): Promise<boolean> {
         return false;
       }
       const maxCount = Math.max(0, Number(entry.limitPerRun) || 0);
+      // consumeQueue=true（2026-12-10 reopen）：定时投递本轮也消费工作台已入队的 approved_queue
+      // （现场 259 岗 0/0 空转的根因），并跑完本轮即结束（见 useAutoChatStore.start 的定时收口）。
       useAutoChatStore.getState().start({
         platforms: targetPlatforms(entry),
         maxCount: maxCount > 0 ? maxCount : undefined,
+        consumeQueue: true,
       });
       useRuntimeLogsStore.getState().addChatLog({
         level: 'info',
         stage: 'system',
-        msg: `⏰ 定时任务「${entry.name}」触发：已启动批量自动投递（平台：${platformText(targetPlatforms(entry))}${maxCount > 0 ? `；本次上限 ${maxCount} 条` : ''}）。`,
+        msg: `⏰ 定时任务「${entry.name}」触发：已启动批量自动投递（平台：${platformText(targetPlatforms(entry))}${maxCount > 0 ? `；本次上限 ${maxCount} 条` : ''}；含已入队岗位，本轮跑完即结束）。`,
       });
       notifyScheduleEvent('定时任务已触发：自动投递', `「${entry.name}」已开始批量投递（平台：${platformText(targetPlatforms(entry))}）。`);
       return true;

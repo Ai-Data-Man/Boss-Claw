@@ -130,6 +130,12 @@ export interface AppConfig {
    * 同一会话 10 分钟内只提醒一次（连发多条不刷屏），HR 明确拒绝绕过聚合且文案不同。
    */
   hrReplyNotify?: boolean;
+  /**
+   * HR 回复自动跟聊总开关（2026-12-10）：false = 只自动发初次招呼语，
+   * HR 已有消息的会话不再进入 AI 跟聊生成（跟聊监听也拒绝启动），回复由用户手动处理。
+   * 默认 true 保持既有行为。
+   */
+  hrAutoReply?: boolean;
   betweenJobsSeconds: number;
   /**
    * 活跃时段（模拟真人作息）：时段外**自动暂停投递**。
@@ -732,6 +738,8 @@ export interface PendingItem {
   followup?: FollowupState;
   /** 是否因风控（验证/封禁）被禁止重试 */
   riskBlocked?: boolean;
+  /** 重点关注标记（2026-12-10）：任务进度页可切换，仅影响「只看重点关注」过滤，不参与投递判定 */
+  starred?: boolean;
   /** 发送后未能确认「本次新增己方气泡」：证据不足，保留页面/标签交人工核对（不自动重发） */
   needsReview?: boolean;
 }

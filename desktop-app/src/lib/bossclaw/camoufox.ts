@@ -228,10 +228,13 @@ export async function camoufoxStatus(platform: string = 'boss'): Promise<Camoufo
 /** 调用 Camoufox 桥（搜索 / 发送 / 登录）——platform 维度进 in-flight 锁，防跨平台串锁 */
 export async function camoufoxCall<T = any>(action: CamoufoxAction, payload?: Record<string, unknown>): Promise<T> {
   const platform = typeof payload?.platform === 'string' && payload.platform ? payload.platform : 'boss';
-  // M-32：无 jobId 的操作（搜索类）原键坍缩为 `search:boss:global`，
-  // 并发搜索不同关键词/城市会被误判为「重复操作」而丢弃。改为把 query/city/page/keyword 纳入键。
+  // M-32：无 jobId 的操作（搜索/查看类）原键坍缩为 `action:platform:global`，
+  // 并发不同关键词/城市搜索会被误判为「重复操作」而丢弃。改为把 query/city/page/keyword 纳入键。
+  // url 进键（2026-12-10 reopen）：view 请求只带 url，原键塌缩为 view:platform:global——
+  // 同平台第二次查看（哪怕不同岗位）被拒后调用方回落系统浏览器（用户报「查看详情只生效一次」）。
+  // 现在同 URL 连点仍合并（防重复开窗），不同 URL 互不阻塞。
   const jobId = typeof payload?.jobId === 'string' && payload.jobId ? payload.jobId : '';
-  const scope = jobId || [payload?.query, payload?.city, payload?.page, payload?.keyword]
+  const scope = jobId || [payload?.query, payload?.city, payload?.page, payload?.keyword, payload?.url]
     .map((v) => (v === undefined || v === null ? '' : String(v)))
     .filter((v) => v !== '')
     .join('|') || 'global';
@@ -385,9 +388,12 @@ export function camoufoxLogout(platform: string = 'boss'): Promise<{ ok: boolean
   return camoufoxCall('logout', { platform });
 }
 
-/** 隐身查看任意岗位/页面 URL：用隐身浏览器登录态打开（可见窗口，等用户关窗），
- *  解决「打开岗位走系统浏览器要求重复登录」。阻塞至窗口关闭（桥内 5 分钟兜底）。 */
-export function camoufoxView(url: string, platform: string = 'boss', os?: string): Promise<{ ok: boolean; viewed?: boolean; message?: string; error?: string }> {
+/** 隐身查看任意岗位/页面 URL：用隐身浏览器登录态打开（可见窗口），
+ *  解决「打开岗位走系统浏览器要求重复登录」。
+ *  打开到页面就绪即返回（2026-12-10 reopen）：窗口由桥内查看会话（view_sessions）持有，
+ *  用户自行关窗、会话复用，不再阻塞至关窗——阻塞式实现 + global in-flight 键正是
+ *  「第二次查看被当重复操作拒绝 → 回落系统浏览器」的根因。 */
+export function camoufoxView(url: string, platform: string = 'boss', os?: string): Promise<{ ok: boolean; viewed?: boolean; reused?: boolean; message?: string; error?: string }> {
   return camoufoxCall('view', { url, platform, os: os || undefined, background: false });
 }
 

@@ -7,7 +7,7 @@
  * - 岗位详情预览（选中岗位的目标 HR/附件/打招呼语编辑等，视文件内实现）
  */
 import { useMemo, useState } from 'react';
-import { Button, Card, Checkbox, Modal, Progress, Segmented, Space, Tag, Tooltip, Typography, message } from 'antd';
+import { Button, Card, Checkbox, Modal, Progress, Segmented, Select, Space, Tag, Tooltip, Typography, message } from 'antd';
 import {
   ReloadOutlined,
   EyeOutlined,
@@ -22,6 +22,8 @@ import {
   WarningOutlined,
   CheckCircleFilled,
   UndoOutlined,
+  StarFilled,
+  StarOutlined,
 } from '@ant-design/icons';
 import { useDataStore } from '@/store/useDataStore';
 import { useRuntimeLogsStore } from '@/store/useRuntimeLogsStore';
@@ -29,6 +31,9 @@ import { useAppStore } from '@/store/useAppStore';
 import { useSettingsStore } from '@/store/useSettingsStore';
 import { useScheduleStore } from '@/store/useScheduleStore';
 import { rerankPending, promoteApprovedToQueue } from '@/lib/bossclaw/priority';
+import { isRemoteWork } from '@/lib/bossclaw/remoteJobs';
+import { camoufoxView } from '@/lib/bossclaw/camoufox';
+import { viewChannelFor } from '@/lib/bossclaw/engineRouting';
 import { pendingStatusMeta } from '@/lib/bossclaw/taskState';
 import { jobCardStatus, scoreChip, JOB_ACTION_TIPS } from '@/lib/bossclaw/statusMeta';
 import PlatformChip from '@/components/PlatformChip';
@@ -37,7 +42,6 @@ import { detectWorkSchedule } from '@/lib/bossclaw/workSchedule';
 import { fitLevelLabel } from '@/lib/bossclaw/fitLevel';
 import type { FitLevel } from '@/lib/bossclaw/fitLevel';
 import { EmptyState } from '@/components/feedback';
-import { electronApi } from '@/lib/electronApi';
 import type { JobPlatform, MatchDimensionEvidence, PendingItem, PendingStatus, TaskRun } from '@/lib/bossclaw/types';
 
 const { Text } = Typography;
@@ -144,17 +148,72 @@ export default function Tasks() {
 
   const isHiddenStatus = (status: PendingStatus) => status === 'ignored' || status === 'skipped';
 
+  // ===== 查看详情跟随引擎设定（2026-12-10 reopen 重写）=====
+  // 判据独立：viewChannelFor（查看语义=「跟当前设定的引擎走」，与投递判据分开）。
+  //   · stealth → camoufoxView（IPC 通道，本页无需浏览器容器；失败只提示真实原因，
+  //     **不自动换引擎**——静默回落系统浏览器正是「只生效一次后变默认浏览器」的缺陷本体）；
+  //   · webview/cloak → 一次性跨页请求，由常驻工作台在对应引擎开新标签（本页无容器）。
+  const openDetailByEngine = (job?: PendingItem['job']) => {
+    const url = String(job?.url || '').trim();
+    if (!url) return;
+    const cfg = useSettingsStore.getState().config;
+    if (viewChannelFor(cfg) === 'stealth') {
+      void camoufoxView(url, String(job?.platform || 'boss'), cfg.camoufox?.os)
+        .then((r) => {
+          if (!r.ok) message.warning(`隐身查看失败（${r.error || '未知原因'}）`);
+        });
+      return;
+    }
+    const platform = (job?.platform || 'boss') as JobPlatform;
+    useAppStore.getState().requestJobView({ url, title: String(job?.title || ''), platform });
+  };
+
+  // ===== 城市过滤 + 重点关注（2026-12-10，spec §3）=====
+  // 城市归档口径：远程语义（标题/地点含远程办公信号，复用 remoteJobs.isRemoteWork）归「远程」档；
+  // 其余取 location 首段（·/空格 之前的城市名），同城市不同区不分裂。
+  const cityOf = (p: PendingItem): string => {
+    if (isRemoteWork(p.job?.title || '', '', p.job?.location || '')) return '远程';
+    const loc = String(p.job?.location || '').trim();
+    if (!loc) return '未标注';
+    return loc.split(/[·\s]/)[0].trim() || '未标注';
+  };
+  const [cityFilter, setCityFilter] = useState<string | undefined>(undefined);
+  const [onlyStarred, setOnlyStarred] = useState(false);
+
   const list = useMemo(
     () =>
       rerankPending(pending, config).filter((p) => {
-        if (filter !== 'all') return p.status === filter;
+        if (filter !== 'all' && p.status !== filter) return false;
         // 「全部」只展示尚未投递的岗位（与工作台同口径）：sent 是终态，混进总览会让列表越用越长。
         // 已投递记录完整保留，可通过「已投递」筛选单独查看、逐条删除或一次清理。
-        if (p.status === 'sent') return false;
-        return showIgnored || !isHiddenStatus(p.status);
+        if (filter === 'all' && p.status === 'sent') return false;
+        if (filter === 'all' && !showIgnored && isHiddenStatus(p.status)) return false;
+        // 城市过滤（叠加）
+        if (cityFilter && cityOf(p) !== cityFilter) return false;
+        // 只看重点关注（叠加）
+        if (onlyStarred && !p.starred) return false;
+        return true;
       }),
-    [pending, config, filter, showIgnored]
+    [pending, config, filter, showIgnored, cityFilter, onlyStarred]
   );
+
+  // 城市选项从当前筛选状态下的岗位聚合（远程置顶，其余按数量降序）——不扫全量 pending，
+  // 选项始终与当前状态筛选的可见集合一致。
+  const cityOptions = useMemo(() => {
+    const base = rerankPending(pending, config).filter((p) => {
+      if (filter !== 'all') return p.status === filter;
+      if (p.status === 'sent') return false;
+      return showIgnored || !isHiddenStatus(p.status);
+    });
+    const counts = new Map<string, number>();
+    for (const p of base) {
+      const c = cityOf(p);
+      counts.set(c, (counts.get(c) || 0) + 1);
+    }
+    return [...counts.entries()]
+      .sort((a, b) => (a[0] === '远程' ? -1 : b[0] === '远程' ? 1 : b[1] - a[1]))
+      .map(([c, n]) => ({ value: c, label: `${c}（${n}）` }));
+  }, [pending, config, filter, showIgnored]);
 
   const counts = useMemo(() => {
     const active = pending.filter((p) => p.status !== 'sent');
@@ -536,10 +595,22 @@ export default function Tasks() {
               })}
             />
           </Space>
-          <Space size={14}>
+          <Space size={14} wrap>
             <Checkbox checked={showIgnored} onChange={(e) => setShowIgnored(e.target.checked)}>
               显示已忽略 / 已跳过
             </Checkbox>
+            <Checkbox checked={onlyStarred} onChange={(e) => setOnlyStarred(e.target.checked)}>
+              只看重点关注{pending.filter((p) => p.starred).length ? `（${pending.filter((p) => p.starred).length}）` : ''}
+            </Checkbox>
+            <Select
+              allowClear
+              placeholder="按城市过滤"
+              size="small"
+              style={{ minWidth: 140 }}
+              value={cityFilter}
+              onChange={(v) => setCityFilter(v)}
+              options={cityOptions}
+            />
             <Text type="secondary" style={{ fontSize: 12 }}>
               当前显示 <Text strong>{list.length}</Text> 个岗位
             </Text>
@@ -818,9 +889,12 @@ export default function Tasks() {
               <div className="job-actions job-actions--tasks">
                 <div className="task-actions-left">
                   <Tooltip title={JOB_ACTION_TIPS.openExternal}>
-                    <Button size="small" className="task-ghost-btn" icon={<EyeOutlined />} onClick={() => p.job?.url && electronApi.external.open(p.job.url)}>
+                    <Button size="small" className="task-ghost-btn" icon={<EyeOutlined />} onClick={() => openDetailByEngine(p.job)}>
                       查看详情
                     </Button>
+                  </Tooltip>
+                  <Tooltip title={p.starred ? '取消重点关注' : '标记为重点关注'}>
+                    <Button size="small" className="task-ghost-btn" icon={p.starred ? <StarFilled style={{ color: '#faad14' }} /> : <StarOutlined />} onClick={() => updatePending(p.id, { starred: !p.starred })} />
                   </Tooltip>
                   <Tooltip title={JOB_ACTION_TIPS.retry}>
                     <Button size="small" className="task-ghost-btn" icon={<ReloadOutlined />} onClick={() => onRetry(p.id)} disabled={isTerminalForActions(p.status)}>

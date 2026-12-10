@@ -191,6 +191,8 @@ function snapshotState(): Record<string, unknown> {
     schedule: { entries: sched.entries || [] },
     autochat: {
       chatRunning: auto.chatRunning,
+      /** 空闲等待（队列处理完、保持运行等新批准）：外部据此区分「等待」与「正在沟通」 */
+      chatIdle: auto.chatIdle,
       activeChatId: auto.activeChatId,
       progress: auto.progress,
       // 跟聊监听状态（外部接管需要知道监听是否在场，spec 7.1.10）

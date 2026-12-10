@@ -31,11 +31,12 @@ import { useDataStore } from '@/store/useDataStore';
 import { useRuntimeLogsStore } from '@/store/useRuntimeLogsStore';
 import { useSettingsStore } from '@/store/useSettingsStore';
 import { useAutoChatStore } from '@/store/useAutoChatStore';
+import { useAppStore } from '@/store/useAppStore';
+import { viewChannelFor } from '@/lib/bossclaw/engineRouting';
 import {
   camoufoxStatus, camoufoxLogin, camoufoxLogout, camoufoxView,
   type CamoufoxStatus,
 } from '@/lib/bossclaw/camoufox';
-import { electronApi } from '@/lib/electronApi';
 import {
   isLockedOut, cooldownRemaining, SAFETY_LIMITS,
 } from '@/lib/bossclaw/safety';
@@ -418,6 +419,12 @@ export default function AutoChat() {
   // ===== AI 跟聊监听：常驻巡检已投递的 BOSS 会话，HR 回消息即带上下文自动回复 =====
   const handleToggleWatch = useCallback(async (on: boolean) => {
     if (!on) { setWatch(false); return; }
+    // hrAutoReply=false（2026-12-10）：用户定盘「只自动初次沟通」——监听的本职就是自动回复，
+    // 总开关关闭时拒绝启动，避免开了个永远不该工作的循环。
+    if (config.hrAutoReply === false) {
+      message.warning('已关闭「HR 回复自动跟聊」：跟聊监听不会自动回复（HR 回复请手动处理）。要恢复请先打开右侧「HR 回复自动跟聊」开关');
+      return;
+    }
     if (!profile) { message.warning('请先在简历中心生成职业画像'); return; }
     if (isLockedOut(config)) {
       message.warning(`账号处于冷却期（剩余约 ${Math.ceil(cooldownRemaining(config) / 60000)} 分钟），暂不能开启跟聊监听`);
@@ -714,15 +721,20 @@ export default function AutoChat() {
                               onClick={() => {
                                 const url = p.job?.url;
                                 if (!url) return;
-                                // 隐身模式下走隐身浏览器打开（带登录态，免重复登录）；
-                                // 查看是用户主动行为 → 窗口可见（camoufoxView 内部 background=false）。
+                                // 按当前引擎打开（2026-12-10 reopen 统一判据 viewChannelFor）：
+                                // stealth 直连 camoufoxView（IPC 通道，本页无需容器，失败只提示不换引擎）；
+                                // webview/cloak 经一次性跨页请求由工作台在对应引擎开新标签。
                                 const cfg = useSettingsStore.getState().config;
-                                if (cfg.camoufox?.enabled && cfg.engineMode === 'camoufox') {
+                                if (viewChannelFor(cfg) === 'stealth') {
                                   void camoufoxView(url, String(p.job?.platform || 'boss'), cfg.camoufox?.os)
-                                    .then((r) => { if (!r.ok) message.warning(r.error || '隐身查看失败，已不打开'); });
+                                    .then((r) => { if (!r.ok) message.warning(`隐身查看失败（${r.error || '未知原因'}）`); });
                                   return;
                                 }
-                                electronApi.external.open(url);
+                                useAppStore.getState().requestJobView({
+                                  url,
+                                  title: String(p.job?.title || ''),
+                                  platform: (p.job?.platform || 'boss') as JobPlatform,
+                                });
                               }}
                               style={{ borderRadius: 6 }}
                             >
@@ -831,6 +843,30 @@ export default function AutoChat() {
                 <div className="setting-row__desc">常驻 BOSS 会话页扫描全部 HR 会话，有新消息即结合聊天记录自动回复（不占用当日投递上限）</div>
               </div>
               <div className="setting-row__control" data-agent-protected><Switch checked={watchRunning} onChange={(v) => { void handleToggleWatch(v); }} /></div>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-row__main">
+                <div className="setting-row__label" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <MessageOutlined style={{ color: 'var(--brand)' }} />
+                  HR 回复自动跟聊
+                </div>
+                <div className="setting-row__desc">
+                  开：HR 回复由 AI 自动生成并发送（上面的「AI 跟聊监听」也依赖它）；
+                  关：只自动发初次招呼语，HR 的回复通过系统提醒通知你、由你手动处理
+                </div>
+              </div>
+              <div className="setting-row__control" data-agent-protected>
+                <Switch
+                  checked={config.hrAutoReply !== false}
+                  onChange={(v) => {
+                    setConfig({ hrAutoReply: v });
+                    // 关开关即停在跑的跟聊监听（2026-12-10 reopen）：监听的本职是自动回复，
+                    // 开关关闭后留着它只会空转占会话页。已提交给底层的在途发送无法撤回（诚实边界）。
+                    if (!v && useAutoChatStore.getState().watchRunning) setWatch(false);
+                  }}
+                />
+              </div>
             </div>
 
             {/* 图片简历 2x2 缩略图网格 */}

@@ -148,10 +148,12 @@ try {
   ok('F2 截断前缀匹配（≥2 字且 expected 开头）', /def _truncated_prefix/.test(pySrc) && /exp\.startswith\(prefix\)/.test(pySrc));
   const acStore = codeOnly(readFileSync(join(root, 'src', 'store', 'useAutoChatStore.ts'), 'utf8'));
   ok('F2 渲染层：身份 500 → continue（不再停整批），602 仍 stop', /result\.code === 500 && \/无法确认当前聊天目标身份\/\.test\(String\(result\.message/.test(acStore) && /身份证据不足已跳过/.test(acStore));
-  ok('F3 桥 /view 路由（可见窗口 + 230s 兜底 < 渲染层 240s 超时）', /parsed\.path == '\/view'/.test(pySrc) && /deadline = time\.time\(\) \+ 230/.test(pySrc));
+  // F3 行为验收移 scheduled-chat-regression V1/P1（会话式查看 + 连续打开）；此处只守路由接线
+  ok('F3 桥 /view 走会话式 view_open（打开即返回，不再阻塞 230s 等关窗）', /parsed\.path == '\/view'/.test(pySrc) && /view_sessions\.view_open\(platform, os_name, url/.test(pySrc) && !/deadline = time\.time\(\) \+ 230/.test(pySrc));
+  ok('F3 logout/clear 前释放查看会话（profile 占用与 Cookie 回写）', /view_sessions\.view_teardown\(platform\)/.test(pySrc));
   ok('F3 主进程 pathMap 含 view', /view: '\/view'/.test(readFileSync(join(root, 'electron', 'main.cjs'), 'utf8')));
   ok('F3 camoufoxView（background=false 恒可见）', /export function camoufoxView\(/.test(camoufoxTs) && /camoufoxCall\('view', \{ url, platform, os: os \|\| undefined, background: false \}\)/.test(camoufoxTs));
-  ok('F3 AutoChat 打开岗位：camoufox 模式走隐身查看', /cfg\.camoufox\?\.enabled && cfg\.engineMode === 'camoufox'/.test(codeOnly(readFileSync(join(root, 'src', 'pages', 'AutoChat.tsx'), 'utf8'))) && /camoufoxView\(url, String\(p\.job\?\.platform \|\| 'boss'\)/.test(readFileSync(join(root, 'src', 'pages', 'AutoChat.tsx'), 'utf8')));
+  ok('F3 AutoChat 打开岗位：viewChannelFor 分流（stealth 直连隐身查看）', /viewChannelFor\(cfg\) === 'stealth'/.test(codeOnly(readFileSync(join(root, 'src', 'pages', 'AutoChat.tsx'), 'utf8'))) && /camoufoxView\(url, String\(p\.job\?\.platform \|\| 'boss'\)/.test(readFileSync(join(root, 'src', 'pages', 'AutoChat.tsx'), 'utf8')));
   ok('F4 非 BOSS already 短路 → opened（先于成功分支，不占配额）', /pf !== 'boss' && \/-already\$\/\.test\(String\(result\.method \|\| ''\)\)/.test(wb) && wb.indexOf("-already$/.test(String(result.method") < wb.indexOf('if (result.ok && result.sent)'));
   // ===== F6 批量沟通入口（2026-12-09 S13）：零已批准但有待确认时不再死禁用 =====
   const acFull = readFileSync(join(root, 'src', 'pages', 'AutoChat.tsx'), 'utf8');
@@ -160,10 +162,35 @@ try {
   ok('F6 批准走 approved 态（自动沟通引擎只消费 approved/opened，approved_queue 会掉队）', /status: 'approved' as const, approvedAt: Date\.now\(\)/.test(acFull));
   ok('F6 无招呼语拦截后仍 start()（批准生效即开跑，缺招呼语者留待确认）', acFull.includes('个岗位缺少招呼语，未入队（留在「待确认」）`);') && /未入队（留在「待确认」）`\);\s*\n\s*start\(\);/.test(acFull));
 
-  // ===== G 工作台「打开」入口跟随引擎（2026-12-09 S14：四处硬编码 openInNewTab(job.url) 不跟引擎）=====
+  // ===== H 自动跟聊开关（2026-12-10：用户定盘只自动初次沟通）=====
+  const tkCode = codeOnly(readFileSync(join(root, 'src', 'pages', 'Tasks.tsx'), 'utf8'));
+  const typesSrc = readFileSync(join(root, 'src', 'lib', 'bossclaw', 'types.ts'), 'utf8');
+  const defaultsSrc = readFileSync(join(root, 'src', 'lib', 'bossclaw', 'defaults.ts'), 'utf8');
+  const acStoreFull = readFileSync(join(root, 'src', 'store', 'useAutoChatStore.ts'), 'utf8');
+  ok('H1 hrAutoReply 配置字段（types）+ 默认 true（defaults，保现状）', typesSrc.includes('hrAutoReply?: boolean') && defaultsSrc.includes('hrAutoReply: true'));
+  // H2 行为验收移 scheduled-chat-regression E7/E8（转人工收口/发送边界）；此处只守接线
+  ok('H2 chatJob 门控：关闭态 needsReply 转人工收口（skipped + 提醒，不补发招呼语）',
+    /result\.needsReply && useSettingsStore\.getState\(\)\.config\.hrAutoReply === false/.test(acStoreFull)
+      && /status: 'skipped'[\s\S]{0,200}不自动跟聊/.test(acStoreFull));
+  ok('H3 跟聊监听启动门控（关闭态拒绝；store 层覆盖 UI 外入口）',
+    acFull.includes('要恢复请先打开右侧「HR 回复自动跟聊」开关')
+      && /setWatch: \(on\) => \{[\s\S]{0,700}hrAutoReply === false/.test(acStoreFull));
+  ok('H4 设置卡开关 UI 接线（AutoChat 页；关开关即停在跑监听）', acFull.includes('HR 回复自动跟聊') && /setConfig\(\{ hrAutoReply: v \}\)/.test(acFull) && /watchRunning\) setWatch\(false\)/.test(acFull));
+  // ===== I 城市过滤 + 重点关注（2026-12-10 交付二）=====
+  ok('I1 城市归档：远程语义复用 isRemoteWork + location 首段（同市不同区不分裂）', tkCode.includes('isRemoteWork(p.job?.title') && tkCode.includes("loc.split(/[·\\s]/)[0]"));
+  ok('I2 starred 字段 + 星标切换按钮', typesSrc.includes('starred?: boolean') && /updatePending\(p\.id, \{ starred: !p\.starred \}\)/.test(tkCode));
+  ok('I3 过滤叠加：城市 × 重点关注 × 状态在同一 list memo', /cityFilter && cityOf\(p\) !== cityFilter/.test(tkCode) && /onlyStarred && !p\.starred/.test(tkCode) && tkCode.includes('只看重点关注') && tkCode.includes('按城市过滤'));
+  // ===== J Tasks 查看详情跟随引擎（2026-12-10 reopen 重写；行为验收在 scheduled-chat-regression V1/V2）=====
+  ok('J1 Tasks 查看详情走 openDetailByEngine（不再直连 external.open）', !/external\.open\(/.test(tkCode) && /onClick=\{\(\) => openDetailByEngine\(p\.job\)\}/.test(tkCode));
+  ok('J2 openDetailByEngine 用 viewChannelFor 分流；stealth 失败只提示、不换引擎；webview/cloak 走跨页请求',
+    /openDetailByEngine[\s\S]{0,500}viewChannelFor\(cfg\)[\s\S]{0,400}camoufoxView\(/.test(tkCode)
+      && tkCode.includes('requestJobView')
+      && !tkCode.includes('改用系统浏览器打开'));
+
+  // ===== G 工作台「打开」入口跟随引擎（2026-12-09 引入；2026-12-10 reopen 改 viewChannelFor + 失败不换引擎）=====
   ok('G1 四处打开入口统一 openJobByEngine（源码无 openInNewTab(p.job.url / activeItem.job.url 直连）', !/openInNewTab\((p|activeItem)\.job\.url/.test(wb) && (wb.match(/openJobByEngine\(/g) || []).length >= 4);
-  ok('G2 openJobByEngine 判据复用 stealth 权威 + 走 camoufoxView', /const openJobByEngine = useCallback[\s\S]{0,700}shouldPreferStealthChannel\(cfg\)[\s\S]{0,300}camoufoxView\(/.test(wb));
-  ok('G3 隐身查看失败回落 webview（可用性优先）', wb.includes('改用内置浏览器打开'));
+  ok('G2 openJobByEngine 判据 viewChannelFor（查看语义独立）+ 走 camoufoxView', /const openJobByEngine = useCallback[\s\S]{0,700}viewChannelFor\(cfg\)[\s\S]{0,400}camoufoxView\(/.test(wb));
+  ok('G3 查看失败不自动换引擎（提示真实原因；回落文案已按 2026-12-10 reopen 移除）', !wb.includes('改用内置浏览器打开') && wb.includes('隐身查看失败'));
 
   // ===== E 已安装产物核对（存在时）：A2 在途守卫文案为新代码独有锚点 =====
   const installedAsar = process.env.BOSSCLAW_INSTALLED_ASAR
