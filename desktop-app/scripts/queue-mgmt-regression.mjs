@@ -192,6 +192,23 @@ try {
   ok('G2 openJobByEngine 判据 viewChannelFor（查看语义独立）+ 走 camoufoxView', /const openJobByEngine = useCallback[\s\S]{0,700}viewChannelFor\(cfg\)[\s\S]{0,400}camoufoxView\(/.test(wb));
   ok('G3 查看失败不自动换引擎（提示真实原因；回落文案已按 2026-12-10 reopen 移除）', !wb.includes('改用内置浏览器打开') && wb.includes('隐身查看失败'));
 
+  // ===== K 清空待确认（2026-12-11：删除式清空，与忽略的永久语义区分；机制断言在 scheduled-chat K1/K2）=====
+  ok('K3 onClearPending 走 removePendingMany（删除而非标 ignored）', /const onClearPending[\s\S]{0,700}removePendingMany\(/.test(wb));
+  ok('K3 清空确认文案写明可重采语义', wb.includes('以后采集到相同岗位时会重新进入'));
+  ok('K3 全部忽略文案含永久警示 + 清空待确认入口存在', /以后不会再被采集进来/.test(wb) && /onClick=\{onRejectAll\}/.test(wb) && /onClick=\{onClearPending\}/.test(wb));
+  // ===== K4 清空投递队列（2026-12-11 amend：确认过但未投的整批清掉，删除式可重采）=====
+  ok('K4 入口双引擎守卫（投递 running/autoAssist + 自动沟通 chatRunning）', /const onClearQueue[\s\S]{0,900}autoAssist[\s\S]{0,300}chatRunning/.test(wb));
+  ok('K4 onOk 实时复查双引擎（防确认框期间启动的竞态）', /onClearQueue[\s\S]{0,1800}onOk[\s\S]{0,400}getState\(\)\.autoAssist \|\| useAutoChatStore[\s\S]{0,80}chatRunning/.test(wb));
+  ok('K4 清空走 removePendingMany（删除式）+ 范围=已确认未投三态', /const onClearQueue[\s\S]{0,2000}removePendingMany\(/.test(wb) && wb.includes("QUEUE_STATES = ['approved_queue', 'approved', 'opened']"));
+  ok('K4 确认文案写明可重采', /const onClearQueue[\s\S]{0,1200}以后采集到相同岗位会重新进入/.test(wb));
+  // K5 布局回归（用户 2026-12-11 截图实证：工具栏塞 6 键把按钮文字挤断）：
+  // 三阶段清空按钮只挂各自标签的提示条右侧（与「清理已投递」同构），工具栏恢复主操作三键
+  ok('K5 清空按钮挂对应标签提示条（pending/approved_queue/sent 三分支）',
+    /filter === 'pending' && \([\s\S]{0,500}onClick=\{onClearPending\}/.test(wb)
+      && /filter === 'approved_queue' && \([\s\S]{0,500}onClick=\{onClearQueue\}/.test(wb)
+      && /filter === 'sent' && \([\s\S]{0,500}onClick=\{onClearDelivered\}/.test(wb));
+  ok('K5 工具栏主操作组不再塞清空按钮（恢复三键）', !/wb-filter-toolbar__right[\s\S]{0,600}onClear(Pending|Queue|Delivered)/.test(wb));
+
   // ===== E 已安装产物核对（存在时）：A2 在途守卫文案为新代码独有锚点 =====
   const installedAsar = process.env.BOSSCLAW_INSTALLED_ASAR
     || (process.platform === 'win32' && process.env.LOCALAPPDATA

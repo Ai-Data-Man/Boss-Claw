@@ -818,16 +818,76 @@ export default function Workbench() {
   const onRejectAll = () => {
     const waiting = pending.filter((p) => p.status === 'pending');
     if (!waiting.length) { message.info('没有待确认的岗位'); return; }
-    // M-39：批量忽略不可逆（岗位离开待确认），前置二次确认并展示数量
+    // M-39：批量忽略不可逆（岗位离开待确认），前置二次确认并展示数量。
+    // 2026-12-11 补永久语义警示：忽略的岗位留在数组里会挡住重采查重（addPendingItem 判重不看状态），
+    // 用户把「清理列表」误用成忽略后，会以为「重采进不来」是 bug——这里把后果说透。
     Modal.confirm({
       title: '忽略全部「待确认」岗位？',
-      content: `将把 ${waiting.length} 个岗位标记为「已忽略」。`,
+      content: `将把 ${waiting.length} 个岗位标记为「已忽略」，以后不会再被采集进来。若只是想清掉这批、以后重采还想再进来，请用旁边的「清空待确认」。`,
       okText: '确认忽略',
       okButtonProps: { danger: true },
       cancelText: '取消',
       onOk: () => {
         setPending(pending.map((p) => (p.status === 'pending' ? { ...p, status: 'ignored' as const } : p)));
         addLog('info', `已忽略 ${waiting.length} 个岗位`);
+        recomputeStats();
+      },
+    });
+  };
+
+  // ===== 清空待确认（2026-12-11：删除式清空，与「全部忽略」语义互补）=====
+  // 区别在重采：删除后岗位不在数组 → 查重（addPendingItem）不命中 → 下次采集同岗位重新
+  // 进入「待确认」；忽略则留在数组里把重采永久挡住（见 K2 机制回归）。模式对齐 onClearDelivered。
+  const onClearPending = () => {
+    const waiting = useDataStore.getState().pending.filter((p) => p.status === 'pending');
+    if (!waiting.length) { message.info('暂无待确认岗位'); return; }
+    Modal.confirm({
+      title: `清空全部「待确认」岗位（${waiting.length} 个）？`,
+      content: '仅删除本地岗位记录；以后采集到相同岗位时会重新进入「待确认」。删除不可恢复。',
+      okText: '确认清空',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      onOk: () => {
+        removePendingMany(waiting.map((p) => p.id));
+        addLog('warn', `已清空 ${waiting.length} 个待确认岗位记录（以后重采会重新进来）`);
+        message.success(`已清空 ${waiting.length} 个待确认岗位`);
+        recomputeStats();
+      },
+    });
+  };
+
+  // ===== 清空投递队列（2026-12-11：确认过但未投的整批清掉，删除式可重采）=====
+  // 原口径（2026-12-07）「确认过的岗位不可删只能撤回」防的是误删入队资产；用户 2026-12-11
+  // 定盘需要整批清队列的口子（批次想重来/岗位会过期），条件=两台引擎都停：清掉后引擎收口
+  // 回写或继续发送会指向已不存在的记录。onOk 内用**实时状态**复查双引擎，防确认框开着时
+  // 引擎被启动的竞态（对齐自动沟通批删守卫模式）。范围=已确认未投三态，pending/sent/终态不动。
+  const QUEUE_STATES = ['approved_queue', 'approved', 'opened'];
+  const onClearQueue = () => {
+    if (running || useAppStore.getState().autoAssist) {
+      message.warning('投递引擎正在运行，请先停止投递再清空队列');
+      return;
+    }
+    if (useAutoChatStore.getState().chatRunning) {
+      message.warning('自动沟通正在运行（含定时投递），请先停止自动沟通再清空队列');
+      return;
+    }
+    const queued = useDataStore.getState().pending.filter((p) => QUEUE_STATES.includes(p.status));
+    if (!queued.length) { message.info('投递队列为空'); return; }
+    Modal.confirm({
+      title: `清空「投递队列」（${queued.length} 个已确认岗位）？`,
+      content: '将删除这些已确认未投岗位的本地记录；以后采集到相同岗位会重新进入「待确认」。删除不可恢复。',
+      okText: '确认清空',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      onOk: () => {
+        if (useAppStore.getState().autoAssist || useAutoChatStore.getState().chatRunning) {
+          message.warning('检测到引擎已启动，本次未清空（请先停止后再试）');
+          return;
+        }
+        const live = useDataStore.getState().pending.filter((p) => QUEUE_STATES.includes(p.status));
+        removePendingMany(live.map((p) => p.id));
+        addLog('warn', `已清空投递队列：${live.length} 个已确认岗位记录（以后重采会重新进来）`);
+        message.success(`已清空 ${live.length} 个投递队列岗位`);
         recomputeStats();
       },
     });
@@ -2929,6 +2989,8 @@ export default function Workbench() {
   const visibleAllCount = showIgnored ? activeAll.length : activeAll.filter((p) => !isHiddenStatus(p.status)).length;
   // 「已投递」总数：标签计数与「清理已投递」入口共用同一口径
   const sentTotal = pending.filter((p) => p.status === 'sent').length;
+  // 投递队列总数（已确认未投三态）：「投递中」标签提示条与「清空投递队列」入口共用同一口径
+  const queuedTotal = pending.filter((p) => QUEUE_STATES.includes(p.status)).length;
   const WB_FILTERS = [
     { key: 'all', label: `全部 ${visibleAllCount}` },
     { key: 'pending', label: `待确认 ${pending.filter((p) => p.status === 'pending').length}` },
@@ -3365,9 +3427,41 @@ export default function Workbench() {
           <Text type="secondary" style={{ fontSize: 11, lineHeight: 1.4 }}>
             {filter === 'sent'
               ? `共 ${sentTotal} 个已投递岗位记录；可逐条删除，也可一次清理全部。`
-              : '待确认岗位按 AI 匹配分从高到低排列；点「确认」即加入「投递中」队列，确认前可先修改求职招呼语（招呼语为空则无法确认）。'}
+              : filter === 'approved_queue'
+                ? `共 ${queuedTotal} 个已确认岗位在投递队列；两台引擎停止时可整批清空（以后采集到相同岗位会重新进来）。`
+                : '待确认岗位按 AI 匹配分从高到低排列；点「确认」即加入「投递中」队列，确认前可先修改求职招呼语（招呼语为空则无法确认）。'}
           </Text>
-          {/* 批量清理入口挂在提示条右侧：只在「已投递」标签下出现，不挤占上方 3 列主操作按钮组 */}
+          {/* 批量清理入口统一挂在提示条右侧、只在对应标签下出现（2026-12-11 起三阶段对齐）：
+              待确认 → 清空待确认；投递中 → 清空投递队列；已投递 → 清理已投递。
+              不挤占上方主操作按钮组——工具栏塞 6 键会把按钮文字挤断（用户截图实证）。 */}
+          {filter === 'pending' && (
+            <Button
+              size="small"
+              danger
+              type="text"
+              className="wb-sort-hint__action"
+              icon={<DeleteOutlined />}
+              onClick={onClearPending}
+              disabled={!pending.some((p) => p.status === 'pending')}
+              title="删除全部待确认岗位记录：以后采集到相同岗位会重新进来（与「全部忽略」的永久不关注不同）"
+            >
+              清空待确认
+            </Button>
+          )}
+          {filter === 'approved_queue' && (
+            <Button
+              size="small"
+              danger
+              type="text"
+              className="wb-sort-hint__action"
+              icon={<DeleteOutlined />}
+              onClick={onClearQueue}
+              disabled={!pending.some((p) => QUEUE_STATES.includes(p.status))}
+              title="删除全部已确认未投岗位（投递中/待投递）：两台引擎停止后才可清；以后采集到相同岗位会重新进来"
+            >
+              清空投递队列
+            </Button>
+          )}
           {filter === 'sent' && (
             <Button
               size="small"

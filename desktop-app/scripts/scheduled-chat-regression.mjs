@@ -370,6 +370,27 @@ const chatRunning = () => useAutoChatStore.getState().chatRunning;
   }
 }
 
+// ===== K 清空待确认的底层机制（2026-12-11：删除后可重采 / 忽略挡重采）=====
+{
+  const mk = (id, jid, url) => ({ id, status: 'pending', createdAt: BASE - 1000, deliveryGreeting: '您好，希望有机会进一步沟通，谢谢。',
+    job: { platform: 'boss', jobId: jid, title: `岗位${jid}`, company: `公司${jid}`, url } });
+  resetStores();
+  const D = useDataStore.getState();
+  D.addPendingItem(mk('kp1', 'KPA', 'https://www.zhipin.com/job_detail/kpa.html'));
+  eq('K1 前置：岗位A 入库', useDataStore.getState().pending.length, 1);
+  useDataStore.getState().removePendingMany(['kp1']);
+  eq('K1 前置：删除后数组清空', useDataStore.getState().pending.length, 0);
+  useDataStore.getState().addPendingItem(mk('kp1b', 'KPA', 'https://www.zhipin.com/job_detail/kpa.html'));
+  ok('K1 删除后同岗位可重新采集入库（清空待确认的机制前提）', useDataStore.getState().pending.length === 1, `len=${useDataStore.getState().pending.length}`);
+
+  resetStores();
+  useDataStore.getState().addPendingItem(mk('kp2', 'KPB', 'https://www.zhipin.com/job_detail/kpb.html'));
+  useDataStore.getState().setPending(useDataStore.getState().pending.map((p) => ({ ...p, status: 'ignored' })));
+  useDataStore.getState().addPendingItem(mk('kp2b', 'KPB', 'https://www.zhipin.com/job_detail/kpb.html'));
+  ok('K2 对照：ignored 留存时同岗位重采被拒（清空必须走删除而非忽略）', useDataStore.getState().pending.length === 1, `len=${useDataStore.getState().pending.length}`);
+  resetStores();
+}
+
 // ===== P1 Python 查看会话单测（本机有引擎 venv 时执行；无则记跳过不失败）=====
 {
   const engineState = join(homedir(), '.bossclaw', 'engine-state.json');
