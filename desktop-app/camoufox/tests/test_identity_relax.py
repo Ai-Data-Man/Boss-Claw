@@ -1,11 +1,13 @@
 """身份校验红线内放宽（_chat_target_error / _identity_matches / _truncated_prefix）——纯离线。
 
-守住的事实（2026-12-09 修复spec B）：
+守住的事实：
   · 602 冲突口径不变（两个完整值明确不等才冲突；截断值不参与冲突判定）；
   · 截断前缀 ≥2 字且 expected 以其开头 → 匹配（放宽）；
   · job_detail 弹窗形态 + expected 双空 → 放行（入口即强身份证据）；
   · 聊天页形态（page_url 不含 job_detail）双空 → 仍拒（500 带诊断）；
   · 500 返回体带 identityProbe（读到/期望/页面形态），渲染层据此自查。
+  · 「竞争者 PK」类平台通知必须判为系统消息，且不计入 friendCount。
+  · BOSS 2026-12 改版后的聊天头部新结构候选必须存在。
 """
 import sys
 import unittest
@@ -65,7 +67,7 @@ class IdentityRelaxTests(unittest.TestCase):
 
 
 class PkNotificationFilterTests(unittest.TestCase):
-    """2026-12-09 实证：竞争者 PK 平台通知被当 HR 真实消息 → 首次打招呼被分流成跟聊回复
+    """实证：竞争者 PK 平台通知被当 HR 真实消息 → 首次打招呼被分流成跟聊回复
     → 等外部 Agent → 什么都不发（用户三岗位全命中）。sysRe 必须过滤它。"""
 
     PK_TEXT = '你与该职位竞争者PK情况共人投递，你超过竞争者优秀竞争者会，建议你查看详细分析'
@@ -85,7 +87,6 @@ class PkNotificationFilterTests(unittest.TestCase):
     def test_count_excludes_system_messages(self):
         """count 只认真实 HR 消息：只有系统通知的会话 count=0（否则被误判'已建立会话'
         走 701 跳过打招呼直接关窗——用户实测窗口开了没输入还标记完成）。"""
-        import re
         import camoufox_server as srv
         src = open(srv.__file__, encoding='utf-8').read()
         self.assertIn('if (fromHr && !sys) {', src, 'friendCount 必须排除系统消息')
@@ -117,7 +118,6 @@ class BackgroundModeTests(unittest.TestCase):
         self.assertFalse(common.background_mode_default())
         common.set_background_mode(True)
         self.assertTrue(common.background_mode_default())
-
 
 if __name__ == '__main__':
     unittest.main()

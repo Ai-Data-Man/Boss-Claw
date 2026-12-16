@@ -112,7 +112,7 @@ export function queryInteractive(
 }
 
 /**
- * H-2：应用自身作用域下的「高危控件」拦截。
+ * 应用自身作用域下的「高危控件」黑名单。
  * agent 经 uiClick / uiType / uiSubmit（scope='app'）可合成点击应用界面控件，
  * `uiClick(label='一键投递'/'开始批量沟通')` 会绕过动作白名单与 executionMode 护栏触发真实批量投递。
  * 判定两层（I11）：① 显式受保护标记 `data-agent-protected`（发送/授权/模型管理控件所在的卡片、行或

@@ -22,7 +22,7 @@ import { currentAiRoute } from './aiRoute';
 import type { Decision } from './types';
 
 /**
- * 启用「AI 整体分 × AI 维度加权分」融合所需的**最小 AI 维度覆盖度**（审查 #3）。
+ * 启用「AI 整体分 × AI 维度加权分」融合所需的**最小 AI 维度覆盖度**。
  *
  * 覆盖度 = AI 实际给出的维度权重 / AI 五维总权重（skill .34 / direction .28 / salary .14 /
  * education .08 / experience .06）。取 0.6 的语义：AI 必须给出覆盖 ≥60% 权重的维度
@@ -32,7 +32,7 @@ import type { Decision } from './types';
  */
 const AI_DIM_FUSION_MIN_COVERAGE = 0.6;
 
-// P3-06：旧版本地匹配 localMatchScore 已删除——它基于「标题命中×3/描述命中×1」的旧口径，
+// 旧版本地匹配 localMatchScore 已删除——它基于「标题命中×3/描述命中×1」的旧口径，
 // 与现口径（computeLocalMatch 按维度命中映射 + 缺口惩罚）分叉，且「供 AI 分轻微平滑兜底」
 // 的用途已不存在（本地分仅 AI 不可用时出场）。现无任何调用方，直接移除。
 
@@ -85,7 +85,7 @@ function pickRelevantSkills(skills: string[], job: JobMeta | null, take = 3): st
   if (!list.length) return [];
   const title = String(job?.title || '').toLowerCase();
   const desc = String(job?.description || '').toLowerCase();
-  // P3-09：正则按词预编译一次——纯英文/数字词用词边界匹配（避免 Java 误命中 JavaScript），中文走子串匹配
+  // 正则按词预编译一次——纯英文/数字词用词边界匹配（避免 Java 误命中 JavaScript），中文走子串匹配
   const compiled = new Map<string, RegExp>();
   for (const s of list) {
     const k = String(s || '').toLowerCase();
@@ -417,7 +417,7 @@ export async function analyzeJob(
   opts?: {
     /**
      * 简历中心的「招呼语提示词预览」专用：跳过本地硬条件短路（不拦截、不发 AI 的早退）。
-     * 预览只验证提示词产出，测试岗位常命中学历/求职类型等硬条件；若照常早退会恒回退本地规则，
+     * 预览只验证提示词产出，测试岗位常命中求职类型/地点/薪资下限等硬条件；若照常早退会恒回退本地规则，
      * 用户永远看不到提示词效果。工作台/采集链路不传该参数，行为不变。
      */
     skipHardBlockShortCircuit?: boolean;
@@ -453,12 +453,13 @@ export async function analyzeJob(
   // 打招呼语统一口径全文（供长度不达标时的独立重写再生成复用）：技能正文 > 简历中心输入框内容 > 内置默认。
   const greetingInstruction = greetingsSkill || inputGreeting || DEFAULT_ANALYZE_GREETING_INSTRUCTIONS;
   // 本地确定性多维匹配（deal-breaker 硬约束 + 可解释维度 + 兜底分），先于 AI 计算：
-  //   - 硬约束不依赖模型判断，信息充分即拦截（学历/经验/地点/求职类型/黑名单/猎头/外部网申/面试方式）；
+  //   - 硬约束不依赖模型判断，信息充分即拦截（经验/地点/求职类型/黑名单/猎头/外部网申/面试方式）；
+  //     学历**不硬拦截**，只在岗位卡出「学历提醒」标签（degreeRequirementReminder），是否投递由用户决定；
   //   - 维度分（技能/方向/地点/薪资/学历/经验）用于 UI 可解释展示与 AI 分校准；
   //   - 缺口判定同时纳入简历原文（简历里的技能表述可能只写在经历行、未落入结构化 facts，
   //     只查画像会误报缺失——如「熟练使用 ChatGPT/Claude/Cursor」）。
   const local = computeLocalMatch(job, profile, config, resumeText);
-  // 本地硬拦快筛前置：确定性硬约束命中（黑名单/城市反选/求职类型/学历经验不足/外部网申/面试方式/猎头…
+  // 本地硬拦快筛前置：确定性硬约束命中（黑名单/城市反选/求职类型/外部网申/面试方式/猎头/薪资下限…
   // 见 computeLocalMatch hardBlocks 清单）→ 结果必然 reject（score ≤35，属不推荐档 0-49 的低端），
   // AI 无任何裁决余地 → 直接返回本地确定性结果、不发 AI。
   // 此前仅靠 skipGreetingNote 省掉 hardBlock 岗位的 greeting 输出 token，评分请求仍全量消耗——
@@ -538,7 +539,7 @@ export async function analyzeJob(
   // 前缀稳定性（服务端 prompt cache 命中的关键）：system 提示词 + 稳定画像 + 简历 恒定在前，
   // 岗位信息在最后——同一份简历连续分析多个岗位时，只有岗位片段变化，前缀逐 token 一致，
   // 命中的输入按缓存价（约为未命中价 1/10）计费。
-  // 注：硬条件拦截岗位在 :356 已早退（不发 AI），此处 hardBlocks 恒为空，不再需要「跳过 greeting」提示（P3-03 死代码已删）。
+  // 注：硬条件拦截岗位在:356 已早退（不发 AI），此处 hardBlocks 恒为空，不再需要「跳过 greeting」提示（死代码已删）。
   // 本地确定性六维初筛（系统生成、可信）：作为 AI 打分基线校准（见 system 提示词「本地校准信息」一节）。
   // 放在岗位数据之后、序列末尾，保持 system + 画像 + 简历 前缀恒定以命中服务端 prompt cache。
   const localAnchorSection = `\n<<<本地校准信息（系统基于画像关键词与简历事实的确定性规则生成，可信；仅作打分基线参考）>>>\n${JSON.stringify({
@@ -590,7 +591,7 @@ ${untrustedJobSection(parts.jobJson)}${localAnchorSection}`,
     return localOnlyResult();
   }
   // ---- 本地确定性结果与 AI 结果融合 ----
-  // 1. 本地硬约束并入（去重）：AI 可能遗漏的确定性拦截（黑名单/地点排除/求职类型/学历经验/外部网申/面试方式）
+  // 1. 本地硬约束并入（去重）：AI 可能遗漏的确定性拦截（黑名单/地点排除/求职类型/外部网申/面试方式）
   const aiBlocks = Array.isArray(result.hardBlocks) ? result.hardBlocks.map((b: unknown) => String(b)) : [];
   const mergedBlocks = [...new Set([...aiBlocks, ...local.hardBlocks])];
   result.hardBlocks = mergedBlocks;
@@ -658,9 +659,9 @@ ${untrustedJobSection(parts.jobJson)}${localAnchorSection}`,
   // 3.6 AI 语义评估维度分（dimensionScores）解析与本地兜底（见 mergeAiDimensions）：
   //     AI 每维输出 {score, evidence}（提示词要求逐维语义评估、纠正本地逐词误报）；
   //     每维以 AI 为准、AI 缺失时本地同维兜底（仅展示）；overall 只按 **AI 实际给出的维度** 加权，
-  //     本地兜底维不得进入 overall（审查 #3）。
+  //     本地兜底维不得进入 overall。
   //     ⚠️ 下方 `delete result.dimensionScores` 属于**就地改写返回值**：llm.ts 的缓存层已改为
-  //     存/取双向克隆（审查 #2），因此这里不再污染缓存条目 —— 若日后回退该克隆，此处必须同步改为
+  //     存/取双向克隆，因此这里不再污染缓存条目 —— 若日后回退该克隆，此处必须同步改为
   //     构造新对象返回，否则二次命中缓存会退化成「无 AI 维度分」。
   const { dimensions: fusedDimensions, evidence: dimensionEvidence, aiDimUsed, aiDimCoverage } =
     mergeAiDimensions(result.dimensionScores, local);
@@ -693,7 +694,7 @@ ${untrustedJobSection(parts.jobJson)}${localAnchorSection}`,
     // 分数 = 60% AI 整体分 + 40% **AI 语义五维加权分**（见 3.6），夹回档位区间——
     // 权重从 70/30 调到 60/40，让「岗位要求与简历相差大」在分数上扣得更明显（维度分低 → 总分显著下探）。
     // AI 未输出任何合法维度分、或 AI 维度覆盖度不足（aiDimCoverage < AI_DIM_FUSION_MIN_COVERAGE，
-    // 见 mergeAiDimensions 注释；审查 #3）时退化为纯整体分：既不用本地逐词弱证据，也不用单一 AI 维
+    // 见 mergeAiDimensions 注释）时退化为纯整体分：既不用本地逐词弱证据，也不用单一 AI 维
     // 独占 40% 权重拉偏 AI 的整体裁决。
     const dimOverall = Number(fusedDimensions.overall);
     if (aiDimUsed && aiDimCoverage >= AI_DIM_FUSION_MIN_COVERAGE && Number.isFinite(dimOverall)) {
@@ -765,14 +766,14 @@ export function mergeAiDimensions(aiRaw: unknown, local: LocalMatchResult): {
 } {
   // AI 五维权重（Σ=0.90）：由 jobMatch.ts 单一来源 AI_DIM_WEIGHTS 派生（含 experience、无 location，
   // location 恒取本地值）——与本地 LOCAL_DIM_WEIGHTS（Σ=0.94，含 location、无 experience）是
-  // 两组刻意不同的集合，共同维度权重数值一致，差异是设计意图（P1-08/P3-05），勿再手写第二份。
+  // 两组刻意不同的集合，共同维度权重数值一致，差异是设计意图，勿再手写第二份。
   const DIM_META: { key: AIDimKey; weight: number }[] = AI_DIM_WEIGHTS.map(([key, weight]) => ({ key, weight }));
   const totalWeight = DIM_META.reduce((s, d) => s + d.weight, 0);
   const src = (aiRaw && typeof aiRaw === 'object' ? aiRaw : {}) as Record<string, unknown>;
   const dims: MatchDimensions = { ...local.dimensions };
   const evidence: MatchDimensionEvidence = {};
   let aiDimUsed = false;
-  // 只累计 **AI 实际给出** 的维度（审查 #3：原实现把本地兜底维一并计入 wSum/wTotal，
+  // 只累计 **AI 实际给出** 的维度（原实现把本地兜底维一并计入 wSum/wTotal，
   // 使 overall 混入本地逐词弱证据并以其 40% 权重进入最终分，而 scoreSource 仍标 'ai'）
   let wSum = 0;
   let wTotal = 0;

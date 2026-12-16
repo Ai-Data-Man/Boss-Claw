@@ -5,12 +5,12 @@
 //   - 隐身发送（friend/add.json + 页面点击兜底）
 //   - 扫码登录（可见窗口）
 // 安全不变量与 Boss-claw 其余投递链路一致：code 36/32 立即停止、交人工处理。
-// 窗口后台化开关（2026-12-09）：camoufoxCall 随每次请求下发 background 标志——
+// 窗口后台化开关：camoufoxCall 随每次请求下发 background 标志——
 // 桥是常驻进程、env 只读一次，请求级下发才能让设置页开关立即生效。
 import { useSettingsStore } from '@/store/useSettingsStore';
 
 /**
- * 单次搜索页数上限（issue #7 P2）。
+ * 单次搜索页数上限（issue #7）。
  *
  * 与 Python 侧 `camoufox_server.py` 的 `DEFAULT_MAX_SEARCH_PAGES` 同源，
  * 服务端还会用 `BOSCLAW_MAX_SEARCH_PAGES` 环境变量覆盖（1~20）。
@@ -72,7 +72,7 @@ export interface CamoufoxJob {
   welfare?: string[];
   /** 岗位发布时间（“今日更新 / N天前更新”等，BOSS 采集新鲜度排序与僵尸岗位过滤的数据源） */
   publishTime?: string;
-  /** HR 活跃度（如「3日内活跃」；BOSS 隐身采集由 card.json 的 activeTimeDesc 回填，供活跃度过滤） */
+  /** HR 活跃度（“今日活跃 / 3日内活跃”等；隐身采集由 card.json 的 activeTimeDesc 回填） */
   hrActive?: string;
   description: string;
   recruiterName: string;
@@ -245,9 +245,9 @@ export async function camoufoxCall<T = any>(action: CamoufoxAction, payload?: Re
   }
   CAMOUFOX_IN_FLIGHT.add(key);
   try {
-    // 窗口后台化开关（2026-12-09）随每次请求下发：桥常驻、env 只读一次，
+    // 窗口后台化开关随每次请求下发：桥常驻、env 只读一次，
     // 请求级下发才能「设置改了立即生效」。显式传了 background 的调用（view/login）不被覆盖。
-    const merged = { ...payload };
+    const merged = { ...(payload || {}) };
     if (merged.background === undefined) {
       merged.background = useSettingsStore.getState().config.camoufox?.backgroundMode !== 'visible';
     }
@@ -425,7 +425,7 @@ export function camoufoxEnabled(config: { camoufox?: { enabled?: boolean } } | u
 /**
  * 判断引擎不可用消息是否属于**永久性**条件（重启无法解决）：
  * 未检测到 Python / 内核未就绪未下载 / 依赖安装中。这类失败重试 3 轮只会白等 24s+
- * 并报误导性的「多次重启失败」（2026-12-07 实测：内核从未下载的机器上自动沟通必走此路径）。
+ * 并报误导性的「多次重启失败」（实测：内核从未下载的机器上自动沟通必走此路径）。
  * 与之相对：无消息的传输层错误是瞬态的，仍交给自愈重启。
  */
 export function isPermanentCamoufoxFailure(message?: string | null): boolean {

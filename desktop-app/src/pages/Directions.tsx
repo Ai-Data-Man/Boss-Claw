@@ -335,10 +335,8 @@ export default function Directions() {
   const onDelete = (id: string) => {
     const it = items.find((i) => i.id === id);
     if (!it) return;
-    // 用 Modal.confirm 而非 Popconfirm（2026-12-06）：同「任务进度页删除任务」根因——系统开启
-    // 「减少动画」时 rc-trigger 的 ready 卡在 false，气泡停在屏幕外（left:-1000vw，真实窗口
-    // 实测气泡 bounds x=-25610，取消按钮点不到），用户点删除毫无反馈。改为居中模态确认，
-    // 与任务进度页删除（Tasks.onDeleteTask）同构，不依赖 rc-trigger 弹层定位。
+    // 用 Modal.confirm 而非 Popconfirm：系统开启「减少动画」时 rc-trigger 的 ready 卡在 false，
+    // 气泡停在屏幕外（实测 bounds x=-25610，取消按钮点不到），用户点删除毫无反馈。
     Modal.confirm({
       title: `删除投递方向「${it.name}」？`,
       content: '删除后可在「根据画像更新」中重新生成画像方向。',

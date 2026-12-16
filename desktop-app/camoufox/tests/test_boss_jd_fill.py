@@ -25,6 +25,10 @@ def url_of(sec):
     return f"/wapi/zpgeek/job/card.json?securityId={quote(sec, safe='')}"
 
 
+def url_of_enc(enc):
+    return f"/wapi/zpgeek/job/card.json?encryptJobId={quote(enc, safe='')}"
+
+
 class FakePage:
     """假 page.evaluate：按 URL 返回预置响应；fail_urls 抛错模拟超时/异常。"""
 
@@ -63,7 +67,7 @@ class FillBossJdTests(unittest.TestCase):
 
     def test_skips_missing_securityid_and_existing_jobdesc(self):
         jobs = [
-            {'encryptJobId': 'A'},                      # 无 securityId → 不请求
+            {'title': '无任何卡片标识'},                # 无 securityId / encryptJobId → 不请求
             {'securityId': 'sec2', 'jobDesc': '已有'},  # 已有 JD → 不覆盖
         ]
         page = FakePage()
@@ -71,6 +75,14 @@ class FillBossJdTests(unittest.TestCase):
         self.assertEqual((filled, attempted), (0, 0))
         self.assertEqual(page.calls, [])
         self.assertEqual(jobs[1]['jobDesc'], '已有')
+
+    def test_falls_back_to_encrypt_job_id(self):
+        # securityId 缺失时退到 encryptJobId（合并上游双参数口径：两个标识都试，换账号不整链路失效）
+        j = {'encryptJobId': 'E1'}
+        page = FakePage({url_of_enc('E1'): card_ok()})
+        filled, attempted = srv.fill_boss_jd(page, [j])
+        self.assertEqual((filled, attempted), (1, 1))
+        self.assertEqual(j['jobDesc'], '岗位职责：负责后端开发。')
 
     def test_failure_is_silent_and_job_kept(self):
         j = {'securityId': 'sec3'}

@@ -1,4 +1,4 @@
-// 重启鬼卡片收口（2026-12-07）——纯函数，唯一权威
+// 重启鬼卡片收口 —— 纯函数，唯一权威
 //
 // 背景：采集循环（runCamoufoxCollect/runVisualCollect）与投递引擎都活在渲染层：应用退出
 // （崩溃/误关/托盘退出/控制桥 reloadRenderer）那一刻循环直接消亡，settleCollectRuns 永远没
@@ -7,7 +7,7 @@
 //
 // 判据：卡片 updatedAt 早于本渲染层会话起点 → 必属上一会话遗留。活跃卡每次更新都会刷新
 // updatedAt（markCollectRun/updateTaskRun 均盖时间戳），恒晚于会话起点，不会被误杀——
-// 曾有无条件收口的写法，会误杀本会话正在跑的卡，已弃（见弹层错位任务返工记录）。
+// 曾有无条件收口的写法，会误杀本会话正在跑的卡，已弃。
 import type { TaskRun } from './types';
 
 export interface GhostRunPatch {

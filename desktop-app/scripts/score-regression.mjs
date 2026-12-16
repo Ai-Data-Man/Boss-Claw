@@ -26,7 +26,7 @@ async function loadScoringModule() {
         "export * from './src/lib/bossclaw/jobMatch.ts';",
         "export { isLocationExcluded } from './src/lib/bossclaw/locationFilter.ts';",
         "export * from './src/lib/bossclaw/fitLevel.ts';",
-        // 批次 6（审查 #3/#41/#43/#44）新增：AI 维度融合口径、关键词词边界、工作制度否定、脱敏邮箱
+        // 批次 6 新增：AI 维度融合口径、关键词词边界、工作制度否定、脱敏邮箱
         "export { mergeAiDimensions } from './src/lib/bossclaw/matching.ts';",
         "export { keywordHit } from './src/lib/bossclaw/resumeMatch.ts';",
         "export * from './src/lib/bossclaw/workSchedule.ts';",
@@ -112,10 +112,11 @@ const {
   meetsHrActivityFilter,
   extractSalaryMentions,
   collectFaultScope,
+  degreeRequirementReminder,
 } = mod;
 
 try {
-  // ===== 一、经验：本地不再计算（2026-09-14 口径变更）=====
+  // ===== 一、经验：本地不再计算（口径变更）=====
   // 经验维度已完全交给 AI 五维评估（job-analysis 的 dimensionScores.experience；提示词口径为
   // 「年限不足 → 降到谨慎档，绝不判不推荐」）。本地原先的「解析 JD 要求年限 / 画像经历区间并集」
   // 与相应断言随之删除，改用下面两条断言守住新口径，防止本地经验计算被悄悄加回来。
@@ -134,93 +135,103 @@ try {
     (blocks) => blocks.length === 0
   );
 
-  // ===== 二、硬约束：学历不达标必须真的拦下来（硬性设置不可突破）=====
+  // ===== 二、学历：不再硬拦截，改为岗位卡「学历提醒」=====
+  // 口径变更：简历里的学历表述存在不确定性（机构名/正文里的学历词），硬拦截判错会让合适岗位
+  // 永久进不了队列。现在学历只影响 education 维度分 + 岗位卡提醒标签，是否投递由用户决定。
+  const bachelorProfileForDegree = () => ({
+    ...baseProfile(),
+    facts: { ...baseProfile().facts, education: ['XX大学 计算机科学与技术 本科'] },
+  });
   checkNoThrow(
-    'JD 要求硕士 + 画像本科 → 命中学历硬约束',
-    () => {
-      const profile = { ...baseProfile(), facts: { ...baseProfile().facts, education: ['XX大学 计算机科学与技术 本科'] } };
-      const job = baseJob({ description: '岗位要求硕士及以上学历，负责后端服务开发' });
-      return computeLocalMatch(job, profile, {}).hardBlocks;
-    },
-    (blocks) => blocks.length > 0 && blocks.some((b) => /学历/.test(b))
+    'JD 要求硕士 + 画像本科 → 不再命中学历硬约束',
+    () => computeLocalMatch(baseJob({ description: '岗位要求硕士及以上学历，负责后端服务开发' }), bachelorProfileForDegree(), {}).hardBlocks,
+    (blocks) => !blocks.some((b) => /学历/.test(b))
   );
   checkNoThrow(
-    '存在硬约束时，兜底分被压到 35 以内',
-    () => {
-      const profile = { ...baseProfile(), facts: { ...baseProfile().facts, education: ['XX大学 计算机科学与技术 本科'] } };
-      const job = baseJob({ description: '岗位要求硕士及以上学历，负责后端服务开发' });
-      return enhancedLocalScore(job, profile, {});
-    },
+    'JD 要求硕士 + 画像本科 → 学历维仍被压低（30 分），参与评分而不是拦截',
+    () => computeLocalMatch(baseJob({ description: '岗位要求硕士及以上学历，负责后端服务开发' }), bachelorProfileForDegree(), {}).dimensions.education,
+    (v) => v === 30
+  );
+  checkNoThrow(
+    'JD 要求硕士 + 画像本科 → 返回学历提醒（要求 3 / 画像 2）',
+    () => degreeRequirementReminder(baseJob({ description: '岗位要求硕士及以上学历，负责后端服务开发' }), bachelorProfileForDegree()),
+    (r) => r && r.required === 3 && r.profileLevel === 2 && /学历提醒/.test(r.label) && /不(?:再)?参与硬拦截/.test(r.detail)
+  );
+  checkNoThrow(
+    '真正的硬约束仍会把兜底分压到 35 以内（以「排除猎头」为例）',
+    () => enhancedLocalScore(baseJob({ isHeadhunter: true }), bachelorProfileForDegree(), { excludeHeadhunters: true }),
     (v) => typeof v === 'number' && v <= 35
   );
 
-  // ===== 三、学历：只认硬约束 + 教育经历行，不被正文里的学历词带跑 =====
+  // ===== 三、学历提醒口径：只认硬约束 + 教育经历行，不被正文里的学历词带跑 =====
   // 旧实现把整个 facts JSON 交给 extractDegree（取最高档）→ 项目行出现「协助博士生调研」
-  // 就把画像判成博士 → 岗位要求硕士也不拦（漏拦，学历硬设置失效）。
+  // 就把画像判成博士 → 学历提醒失效。
   checkNoThrow(
-    '正文含「博士」但教育经历为本科 → 学历仍按本科判定，要求硕士时命中硬约束',
+    '正文含「博士」但教育经历为本科 → 提醒仍按画像本科（2）判定',
     () => {
       const profile = {
         ...baseProfile(),
         facts: { ...baseProfile().facts, education: ['XX大学 计算机科学与技术 本科'], projects: ['协助博士生完成实验数据整理'] },
       };
-      const job = baseJob({ description: '岗位要求硕士及以上学历，负责后端服务开发' });
-      return computeLocalMatch(job, profile, {}).hardBlocks;
+      return degreeRequirementReminder(baseJob({ description: '岗位要求硕士及以上学历，负责后端服务开发' }), profile);
     },
-    (blocks) => blocks.some((b) => /学历/.test(b))
+    (r) => r && r.required === 3 && r.profileLevel === 2
   );
   checkNoThrow(
-    '画像完全没有学历信息时不误拦（profileDegreeLevel = 0）',
+    '画像完全没有学历信息 → 不硬拦，但提醒标注「画像未填」（profileLevel = 0）',
     () => {
       const profile = { ...baseProfile(), facts: { ...baseProfile().facts, projects: ['协助博士生完成实验数据整理'] } };
       const job = baseJob({ description: '岗位要求本科及以上学历' });
-      return computeLocalMatch(job, profile, {}).hardBlocks;
+      return {
+        blocks: computeLocalMatch(job, profile, {}).hardBlocks.filter((b) => /学历/.test(b)),
+        reminder: degreeRequirementReminder(job, profile),
+      };
     },
-    (blocks) => !blocks.some((b) => /学历/.test(b))
+    (r) => r.blocks.length === 0 && r.reminder && r.reminder.required === 2 && r.reminder.profileLevel === 0
   );
 
   // ===== 三之二、JD 学历要求解析：不得把「及以上」升档，不得采信「优先」与薪酬福利句 =====
-  // 真实误拦（2026-10-03）：JD 写「本科及以上学历在读（本科大四、研究生优先）」/ 福利段写
+  // 真实误拦：JD 写「本科及以上学历在读（本科大四、研究生优先）」/ 福利段写
   // 「硕士研究生实习薪资 3500 元/月」，旧实现全文取最高档 → 判成「要求硕士」→ 本科画像被硬拦。
   const bachelorProfile = () => ({
     ...baseProfile(),
     facts: { ...baseProfile().facts, education: ['XX大学 计算机科学与技术 本科'] },
   });
   checkNoThrow(
-    '「本科及以上学历在读（本科大四、研究生优先）」+ 画像本科 → 不得命中学历硬约束',
-    () => computeLocalMatch(baseJob({ description: '任职要求：本科及以上学历在读（本科大四、研究生优先），计算机、软件工程等相关专业' }), bachelorProfile(), {}).hardBlocks,
-    (blocks) => !blocks.some((b) => /学历/.test(b))
+    '「本科及以上学历在读（本科大四、研究生优先）」+ 画像本科 → 不提示学历差距',
+    () => degreeRequirementReminder(baseJob({ description: '任职要求：本科及以上学历在读（本科大四、研究生优先），计算机、软件工程等相关专业' }), bachelorProfile()),
+    (r) => r === null
   );
   checkNoThrow(
-    '「本科及以上 + 福利段『硕士研究生实习薪资 3500 元/月』」+ 画像本科 → 不得命中学历硬约束',
+    '「本科及以上 + 福利段『硕士研究生实习薪资 3500 元/月』」+ 画像本科 → 不提示学历差距',
     () => {
       const desc = '任职要求：\n1、本科及以上，计算机相关专业优先;熟悉 AI 辅助编程者优先;\n薪酬福利：\n1、实习薪资标准：本科生实习薪资为 3000 元/月;硕士研究生实习薪资为 3500 元/月。';
-      return computeLocalMatch(baseJob({ description: desc }), bachelorProfile(), {}).hardBlocks;
+      return degreeRequirementReminder(baseJob({ description: desc }), bachelorProfile());
     },
-    (blocks) => !blocks.some((b) => /学历/.test(b))
+    (r) => r === null
   );
   checkNoThrow(
-    '「硕士优先」不是硬性要求 → 画像本科不拦',
-    () => computeLocalMatch(baseJob({ description: '岗位职责：后端开发。任职要求：本科及以上学历，硕士研究生优先' }), bachelorProfile(), {}).hardBlocks,
-    (blocks) => !blocks.some((b) => /学历/.test(b))
+    '「硕士优先」不是硬性要求 → 画像本科不提示学历差距',
+    () => degreeRequirementReminder(baseJob({ description: '岗位职责：后端开发。任职要求：本科及以上学历，硕士研究生优先' }), bachelorProfile()),
+    (r) => r === null
   );
   checkNoThrow(
-    '「本科以上」漏判修复：画像大专 + JD 要求本科以上 → 必须拦下',
+    '「本科以上」漏判修复：画像大专 + JD 要求本科以上 → 提示学历差距（要求 2 / 画像 1）',
     () => {
       const profile = { ...baseProfile(), facts: { ...baseProfile().facts, education: ['XX学院 软件技术 大专'] } };
-      return computeLocalMatch(baseJob({ description: '任职要求：本科以上学历，负责后端服务开发' }), profile, {}).hardBlocks;
+      return degreeRequirementReminder(baseJob({ description: '任职要求：本科以上学历，负责后端服务开发' }), profile);
     },
-    (blocks) => blocks.some((b) => /学历/.test(b))
+    (r) => r && r.required === 2 && r.profileLevel === 1
   );
   checkNoThrow(
-    '真正的「硕士及以上」要求仍必须拦下（不得被新口径放过）',
-    () => computeLocalMatch(baseJob({ description: '任职要求：硕士及以上学历，计算机相关专业' }), bachelorProfile(), {}).hardBlocks,
-    (blocks) => blocks.some((b) => /学历/.test(b))
+    '真正的「硕士及以上」要求 → 提示学历差距（要求 3 / 画像 2）',
+    () => degreeRequirementReminder(baseJob({ description: '任职要求：硕士及以上学历，计算机相关专业' }), bachelorProfile()),
+    (r) => r && r.required === 3 && r.profileLevel === 2
   );
   checkNoThrow(
     '「学历不限」不构成要求',
-    () => computeLocalMatch(baseJob({ description: '任职要求：学历不限，有相关经验即可' }), bachelorProfile(), {}).hardBlocks,
-    (blocks) => !blocks.some((b) => /学历/.test(b))
+    () => degreeRequirementReminder(baseJob({ description: '任职要求：学历不限，有相关经验即可' }), bachelorProfile()),
+    (r) => r === null
   );
 
   // ===== 四、城市反选：跨省同名城市不得互相误杀 =====
@@ -348,7 +359,7 @@ try {
     (v) => typeof v === 'number' && v >= 55
   );
 
-  // ===== 六、AI 维度融合口径（审查 #3）=====
+  // ===== 六、AI 维度融合口径 =====
   // 铁律：AI 分 = 最终分；本地五维只做 UI 展示 + AI 不可用时的兜底，**禁融合**。
   // 原实现把「AI 缺失维」用本地值补齐后一并计入 wSum/wTotal → 本地逐词分以 40% 权重进入总分。
   const localOnly = (over = {}) => ({
@@ -388,7 +399,7 @@ try {
   const dimClamp = mergeAiDimensions({ skill: { score: 120 }, direction: { score: -5 } }, localOnly());
   check('AI 维度分越界被夹到 0-100', [dimClamp.dimensions.skill, dimClamp.dimensions.direction], (v) => v[0] === 100 && v[1] === 0);
 
-  // ===== 七、关键词词边界（审查 #41）：`\b` 对 C# / C++ / .NET 方向性失效 =====
+  // ===== 七、关键词词边界：`\b` 对 C# / C++ / .NET 方向性失效 =====
   check('keywordHit「C#」命中（旧实现 \\b 假阴性）', keywordHit('C#', '熟悉 C# 开发'), true);
   check('keywordHit「C#」不命中 c#abc（右界收紧，原为子串误命中）', keywordHit('C#', 'c#abc 模板'), false);
   check('keywordHit「C++」命中', keywordHit('C++', '要求 C++ 经验'), true);
@@ -399,7 +410,7 @@ try {
   check('keywordHit「React」常规命中', keywordHit('React', 'react 开发经验'), true);
   check('keywordHit 中文仍按子串匹配', keywordHit('前端', '资深前端开发'), true);
 
-  // ===== 八、工作制度否定表述（审查 #44）=====
+  // ===== 八、工作制度否定表述 =====
   check('「非双休」不再被判为双休', detectWorkSchedule({ description: '本岗位非双休' }).detected, false);
   check('「不是双休」不再被判为双休', detectWorkSchedule({ description: '不是双休，介意者勿投' }).detected, false);
   check('「非周末双休」不再被判为双休', detectWorkSchedule({ description: '非周末双休' }).detected, false);
@@ -409,7 +420,7 @@ try {
   check('「非双休 + 每周工作5.5天」→ 硬数字优先', detectWorkSchedule({ description: '非双休，每周工作5.5天' }).label, '每周 5.5 天');
   check('「非双休 + 月休6天」→ 月休优先', detectWorkSchedule({ description: '非双休，月休6天' }).label, '月休 6 天');
 
-  // ===== 九、脱敏：EMAIL_RE 带 /g 的 lastIndex 漂移（审查 #43）=====
+  // ===== 九、脱敏：EMAIL_RE 带 /g 的 lastIndex 漂移 =====
   check(
     '连续两行孤立邮箱都被删除（旧实现漏删第二行 → 明文残留）',
     desensitizeResumeText('a@b.com\nc@d.com\n张三').includes('@'),
@@ -423,7 +434,7 @@ try {
   );
   check('孤立手机号整行删除', desensitizeResumeText('13800138000\n张三').trim(), '张三');
 
-  // ===== 十、HR 活跃度分级（审查 #98）=====
+  // ===== 十、HR 活跃度分级 =====
   // 旧实现 `/在线/` 置于所有判断之前 → 卡片文本里的「在线简历」「在线沟通」都被判为最高活跃（7），
   // 使「仅在线」筛选放行长期不活跃的岗位（浪费每日配额）。
   check('「在线」整段 → 7 级', hrActivityRank('在线'), 7);
@@ -459,7 +470,7 @@ try {
   check('extractSalaryMentions 缺省月工作日 = 双休口径 22 天（200元/天 → 4.4K/月）', extractSalaryMentions('200元/天')[0]?.monthlyK ?? null, 4.4);
   check('显式传单休口径 26 天：200元/天 → 5.2K/月', extractSalaryMentions('200元/天', 26)[0]?.monthlyK ?? null, 5.2);
 
-  // ===== 十二、采集故障范围分类（审查 #83）=====
+  // ===== 十二、采集故障范围分类 =====
   // 队列级 = 账号/环境级 → 整批中止；平台级 = 只收口当前平台。分类错了要么过度阻断、要么带病续跑。
   check('1006 限速 → 平台级（旧实现落到 queue 兜底，一次限速即中止全平台采集）', collectFaultScope(1006), 'platform');
   for (const code of [32, 35, 36, 37, 38]) {

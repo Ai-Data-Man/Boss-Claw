@@ -37,15 +37,35 @@ import { platformEnabled, platformLabel, platformPriority, platformSupports } fr
 import { claimDelivery, isDeliveryClaimed, releaseDelivery } from '@/lib/bossclaw/deliveryLock';
 import { hrReplyConvKey, notifyHrReply } from '@/lib/notify';
 import { autoOutcomePatch } from '@/lib/bossclaw/outcome';
+import { relevanceGate } from '@/lib/bossclaw/relevance';
 import type { PendingItem, ImageResume, JobPlatform, ProgressStage } from '@/lib/bossclaw/types';
 
 type ChatJobOutcome = 'success' | 'failed' | 'stop' | 'continue' | 'retry';
 
 /**
- * 自动推进求职进展（P1-6）：只写 progressStage / progressUpdatedAt，绝不动 status。
+ * 把「可能不是字符串」的 AI 返回值取出真实文本（事故 A2 的根因就在这条路上：
+ * 模型偶尔返回 { text } / { content } 结构化对象，直接透传会把 `[object Object]` 发给真实 HR）。
+ * 主进程还有一层出站闸门兜底（electron/lib/outbound-text.cjs），这里是第一道。
+ */
+function asText(v: unknown): string {
+  if (typeof v === 'string') return v;
+  if (v == null) return '';
+  if (Array.isArray(v)) return v.map(asText).join('');
+  if (typeof v === 'object') {
+    const o = v as Record<string, unknown>;
+    for (const k of ['text', 'content', 'message', 'reply']) {
+      if (typeof o[k] === 'string' && (o[k] as string).trim()) return o[k] as string;
+    }
+    try { return JSON.stringify(v); } catch { return ''; }
+  }
+  return String(v);
+}
+
+/**
+ * 自动推进求职进展：只写 progressStage / progressUpdatedAt，绝不动 status。
  * 读 store 里的**当前值**而不是调用方手里的快照 —— 跟聊期间用户可能已手动改成更靠后的阶段。
  *
- * P0-2 起同一次写入还会向 `outcome` 时间线追加一条 `auto` 事件（规则完全复用
+ * 同一次写入还会向 `outcome` 时间线追加一条 `auto` 事件（规则完全复用
  * `autoOutcomePatch`：阶段推进口径只有一处，避免「快照推进了但时间线没记」）。
  */
 function markProgress(id: string, stage: ProgressStage, note?: string): void {
@@ -98,7 +118,7 @@ const BATCH_ELIGIBLE = ['approved', 'opened'];
 const IDLE_POLL_MS = 6000;
 
 // ---- 模块级运行态（不受组件卸载影响）----
-// P2-04：原 5 个独立 let（runToken / busy / ownerRun / processedIds / cancelRequested）承载运行态，
+// 原 5 个独立 let（runToken / busy / ownerRun / processedIds / cancelRequested）承载运行态，
 // 其中「busy 互斥」与「ownerRun 归属」是同一件事的两个表达，曾有两处手写复位需人工保证一致。
 // 现收敛为单一对象 currentRun：null = 空闲，busy↔owner 的配对由「对象是否仍是 currentRun」唯一表达；
 // 运行 token 单调递增，stop()/自然结束时 currentRun 置空即作废旧 run（并发/串台由引用比较保证）。
@@ -112,7 +132,7 @@ interface EngineRun {
 let nextRunToken = 0;                    // 单调递增：每次 start()/chatOne() 取新 token
 let currentRun: EngineRun | null = null; // 单一真值：null = 空闲（替代原 busy 互斥量 + ownerRun 归属）
 // pacer 与「连续投递计数」都**不在本模块持有**：二者是账号级保护，必须与「工作台一键投递」
-// 共享同一实例（见 deliveryThrottle.ts / 审查 #73）。本模块只经 pacerNow() 取共享 pacer。
+// 共享同一实例（见 deliveryThrottle.ts）。本模块只经 pacerNow() 取共享 pacer。
 const pacerNow = () => sharedPacer(useSettingsStore.getState().config.maxActionsPerMinute);
 
 // =====「AI 跟聊监听」常驻循环（对齐觅星小臣的单一串行 worker）=====
@@ -143,12 +163,12 @@ function looksEngineDown(r: CamoufoxChatResult): boolean {
 /**
  * 带引擎自愈的沟通调用：因引擎不可用失败 → 自动重启 Camoufox 引擎并重试当前岗位；
  * 连续 MAX_ENGINE_RESTART 次重启仍失败 → 返回 {dead:true}，由调用方自动停止自动沟通。
- * guard（2026-12 外部接管）：第一次调用与每次重启重试之前都检查；为假（模式切换作废 / 用户停止 /
+ * guard（外部 Agent 接管）：第一次调用与每次重启重试之前都检查；为假（模式切换作废 / 用户停止 /
  * 原运行已被新运行取代）时不再调用发送闭包——闭包捕获的是生成时的回复文本，等待数分钟后
- * 旧回复不能再发出去（F41、F51）。
- * 永久性止损（2026-12-07）：重启返回 not-ready 且原因命中 isPermanentCamoufoxFailure
- * （内核未下载 / 无 Python / 依赖安装中）时，重启不可能成功——首轮即返回 dead + deadReason，
- * 不再空转 3 轮 24s+；调用方把原因写进岗位错误与日志（含安装指引），替代误导性的「多次重启失败」。
+ * 旧回复不能再发出去。
+ * 永久性止损：重启返回 not-ready 且原因命中 isPermanentCamoufoxFailure（内核未下载 / 无 Python /
+ * 依赖安装中）时，重启不可能成功——首轮即返回 dead + deadReason，不再空转 3 轮 24s+；
+ * 调用方把原因写进岗位错误与日志（含安装指引），替代误导性的「多次重启失败」。
  */
 async function chatWithEngineRecovery(
   send: () => Promise<CamoufoxChatResult>,
@@ -240,7 +260,7 @@ async function aiReplyAndSend(args: {
   const { addChatLog, addLog } = useRuntimeLogsStore.getState();
   const platform = String(item.job?.platform || 'boss');
   const hrPreview = hrMessage.slice(0, 200);
-  // 通知参数（P1-4）：聚合键按「HR 名 + 公司」，点击跳转按 HR 名（没有就用公司名，走同一套归一匹配）。
+  // 通知参数：聚合键按「HR 名 + 公司」，点击跳转按 HR 名（没有就用公司名，走同一套归一匹配）。
   // 提醒只在「确认有一条 HR 新消息、且能落到会话上」时发；通知本身不参与任何业务判断。
   const hrName = String(item.job?.recruiterName || '').trim();
   const notifyBase = {
@@ -367,11 +387,23 @@ async function aiReplyAndSend(args: {
   // 发送结果另有日志与岗位状态收口，通知不承担「成功/失败」的表达。
   notifyHrReply(notifyBase);
 
+  // 事故 A2：AI 可能返回结构化对象，先把真实文本取出来，后续日志与发送都只用这一份。
+  const replyText = asText(reply.text);
+  if (!replyText.trim()) {
+    // 取不出文本（对象里也没有 text/content/message/reply）→ 放弃本次，绝不发空串。
+    // 不落「已回复」指纹：下一轮可以重新生成，而不是把这条 HR 消息永久判成已处理。
+    addChatLog({
+      level: 'warn', stage: 'ai_reply', jobId, jobTitle: title, company,
+      msg: 'AI 返回的内容里取不到有效文本，已放弃本次发送（未落已回复指纹，下一轮重试）',
+    });
+    return { outcome: 'none' };
+  }
+
   addChatLog({
     level: reply.method === 'ai' ? 'info' : 'warn',
     stage: 'ai_reply', jobId, jobTitle: title, company,
-    msg: reply.method === 'ai' ? `AI 回复已生成：${reply.text.slice(0, 60)}...` : (reply.warning || 'AI 回复已生成'),
-    errorDetail: reply.text,
+    msg: reply.method === 'ai' ? `AI 回复已生成：${replyText.slice(0, 60)}...` : (reply.warning || 'AI 回复已生成'),
+    errorDetail: replyText,
   });
   if (reply.interview) {
     // 求职进展：AI 识别到面试邀约 → 已约面（只前进，不覆盖更靠后的阶段）
@@ -382,14 +414,25 @@ async function aiReplyAndSend(args: {
     });
   }
 
+  // 发送边界：生成等待可达数分钟，期间用户关掉「HR 回复自动跟聊」→ 已生成的回复不再发送
+  // （不写指纹、不改岗位状态，岗位随批量继续；后续 HR 回复由用户手动处理）。
+  if (useSettingsStore.getState().config.hrAutoReply === false) {
+    addChatLog({
+      level: 'warn', stage: 'ai_reply', jobId, jobTitle: title, company,
+      msg: '生成期间已关闭「HR 回复自动跟聊」，本轮回复未发送（HR 回复请手动处理）',
+      errorDetail: hrPreview,
+    });
+    return { outcome: 'none' };
+  }
+
   const canAttach = platformSupports(platform as JobPlatform, 'attach');
   // 发送守卫（F41、F51）：第一次调用与每次引擎重启重试之前都检查「代数未变 + 原运行仍是当前运行
   // 且未被停止」；生成要等数分钟（外部接管），这期间用户切换模式或点「停止」后旧回复不能再发
   const replySend = await chatWithEngineRecovery(
-    () => camoufoxChat(jobId, reply.text, {
+    () => camoufoxChat(jobId, replyText, {
       ...baseOpts,
       mode: 'reply',
-      replyText: reply.text,
+      replyText,
       // HR 索要简历 → 回复后附带在线简历（图片简历仍按用户设置）
       sendOnlineResume: canAttach && (Boolean(baseOpts.sendOnlineResume) || reply.sendResume),
     }),
@@ -418,7 +461,7 @@ async function aiReplyAndSend(args: {
     recordEvent('invalidated', reply.source || 'local', { reason: modeSwitched ? 'mode_switch' : 'user_stop' });
     return { outcome: modeSwitched ? 'invalidated' : 'cancelled' };
   }
-  // 审查 #1：只有**真正发送成功**才记录「已回复的 HR 消息指纹」。
+  // 只有**真正发送成功**才记录「已回复的 HR 消息指纹」。
   // 原实现不校验 result.ok/sent 就落指纹：发送失败时该条消息会被后续轮次判成「已回复」跳过，
   // 而岗位又已按失败收口 —— 等于这条 HR 消息永久得不到回复。失败时不落指纹，下一轮可重试。
   const replySentOk = Boolean(replySend.result?.ok && replySend.result?.sent);
@@ -447,7 +490,7 @@ async function aiReplyAndSend(args: {
 /** 单条岗位沟通（桥接 camoufox，逻辑与旧 useAutoChatEngine.chatJob 一致）
  *  `run` 由调用方传入（自身持有 currentRun 的那个 run 对象）——避免 stop() 在置位取消信号的
  *  同一步就把 currentRun 置 null，导致此处读 `currentRun?.cancelRequested` 恒为 falsy、
- *  「发送前取消」守卫失效（审查 H-3）。 */
+ * 「发送前取消」守卫失效。*/
 async function chatJob(item: PendingItem, run: EngineRun): Promise<ChatJobOutcome> {
   const current = useDataStore.getState().pending.find((p) => p.id === item.id);
   if (!current || current.status === 'watchlisted') return 'continue';
@@ -501,8 +544,8 @@ async function chatJob(item: PendingItem, run: EngineRun): Promise<ChatJobOutcom
     // attach = 投递时补发简历附件 / 在线简历。当前仅 BOSS 聊天链路支持；
     // 其余平台 deliver() 会忽略这两个参数，故这里直接不下发，避免构造无用的 base64 负载。
     const canAttach = platformSupports(platform as JobPlatform, 'attach');
-    // P04：真正发送前检查取消信号——已用户停止，则不发送、不计成功，保留岗位待下次恢复
-    // （审查 H-3：必须检查**调用方持有的 run**，而非模块级 currentRun —— stop() 会在置位信号的
+    // 真正发送前检查取消信号——已用户停止，则不发送、不计成功，保留岗位待下次恢复
+    // （必须检查**调用方持有的 run**，而非模块级 currentRun —— stop() 会在置位信号的
     //  同一步把 currentRun 置 null，若读 currentRun 则判据恒为 falsy、取消失效仍会真实发送）
     if (run.cancelRequested) {
       addChatLog({ level: 'warn', stage: 'system', jobId, jobTitle: title, company, msg: '⏹ 已取消发送（用户已停止），岗位保留待下次恢复' });
@@ -578,10 +621,10 @@ async function chatJob(item: PendingItem, run: EngineRun): Promise<ChatJobOutcom
       return 'stop';
     }
 
-    // 身份校验证据不足（code 500，2026-12-09 起 Python 带诊断）：证据不足 ≠ 确定冲突，
-    // 原先整批停住会让一个「面板身份读不到」的岗位卡死全队列。改为逐岗 failed（带诊断）
-    // 后继续下一岗——602 真冲突仍整批停（见上）。诊断原文进 error 与日志，便于区分
-    // 「真串人」与「选择器读不到」，按样本校准（修复spec B / 任务 Q5）。
+    // 身份校验证据不足（code 500，Python 侧带 identityProbe 诊断）：证据不足 ≠ 确定冲突，
+    // 整批停住会让一个「面板身份读不到」的岗位卡死全队列。改为逐岗 failed（带诊断）后继续
+    // 下一岗——602 真冲突仍整批停（见上）。诊断原文进 error 与日志，便于区分「真串人」
+    // 与「选择器读不到」。
     if (result.code === 500 && /无法确认当前聊天目标身份/.test(String(result.message || ''))) {
       const probe = (result as { identityProbe?: { recruiter?: string; company?: string; pageUrl?: string } }).identityProbe;
       const diag = probe
@@ -605,9 +648,9 @@ async function chatJob(item: PendingItem, run: EngineRun): Promise<ChatJobOutcom
       return 'continue';
     }
 
-    // ===== 会话记录写入点（外部 Agent 接管，7.3.4）：拿到聊天记录后立即入账 =====
-    // 位置在「已建立会话无需回复」与指纹两处早退之前——早退的会话同样入账（F52）。
-    // 会话键必须用沟通结果返回的核验身份（conversationName/conversationCompany，F59）：
+    // ===== 会话记录写入点（外部 Agent 接管）：拿到聊天记录后立即入账 =====
+    // 位置在「已建立会话无需回复」与指纹两处早退之前——早退的会话同样入账。
+    // 会话键必须用沟通结果返回的核验身份（conversationName/conversationCompany）：
     // 岗位元数据里的 recruiterName 可能为空，且用它会与监听路径按真实会话名入账的记录分裂；
     // 身份缺失时本轮不写（不得用公司级键把同公司不同 HR 的会话合并）。
     // 目标冲突（上方 602 分支）时不记录：打开的可能不是该岗位的会话。
@@ -642,7 +685,6 @@ async function chatJob(item: PendingItem, run: EngineRun): Promise<ChatJobOutcom
         });
       }
     }
-
     // 已与 HR 建立会话且无需回复（code 701）→ 不重复发打招呼语，标记跳过并收口
     if (result.alreadyChatted || result.code === 701) {
       updatePending(item.id, { status: 'skipped', error: '已建立会话，跳过重复打招呼', retryable: false });
@@ -656,10 +698,9 @@ async function chatJob(item: PendingItem, run: EngineRun): Promise<ChatJobOutcom
 
     // HR 已发来消息 →「AI 跟聊」（对齐 AI-BossJob aiReply + 觅星小臣多轮决策）：
     // 带完整聊天记录生成结构化回复并以回复文本发送。仅 BOSS 聊天链路支持。
-    // hrAutoReply=false（2026-12-10 reopen 修正语义）：HR 已有真实回复 → 转人工收口。
-    // Python /chat 命中 needsReply（code 700）时**未发送任何消息**——这里既不进 AI 生成/重试，
-    // 也不补发招呼语（会话里已有 HR 真实消息，强塞初次招呼语违背「后续 HR 再回我手动回」）：
-    // 岗位收口 skipped 并提醒用户到会话手动处理，批量继续下一岗位。
+    // hrAutoReply=false：HR 已有真实回复 → 转人工收口。Python /chat 命中 needsReply（code 700）
+    // 时**未发送任何消息**——这里既不进 AI 生成/重试，也不补发招呼语（会话里已有 HR 真实消息，
+    // 强塞初次招呼语违背「后续 HR 再回我手动回」）：岗位收口 skipped 并提醒，批量继续下一岗位。
     // 判定读当前配置而非入口快照：开关刚关掉的那一轮也要按关闭处理。
     if (platform === 'boss' && result.needsReply && useSettingsStore.getState().config.hrAutoReply === false) {
       const hrMessage = String(result.hrLastMessage || '').trim();
@@ -755,7 +796,7 @@ async function chatJob(item: PendingItem, run: EngineRun): Promise<ChatJobOutcom
       });
 
       if (cfg.sendOnlineResume || cfg.sendResumeImage) {
-        // 审查 #64：这条日志原先恒写「已触发在线简历/图片简历打包同步」——**未判 canAttach 就断言完成**，
+        // 这条日志原先恒写「已触发在线简历/图片简历打包同步」——**未判 canAttach 就断言完成**，
         // 在平台不支持附件（canAttach=false，如非 BOSS 平台）或附件未真正附上时属虚假陈述，
         // 会误导用户以为简历已随招呼语发出。现按能力矩阵区分「已按设置请求」与「平台不支持」，
         // 并明确成功与否以聊天窗气泡为准（发送结果不在此处可判定）。
@@ -964,7 +1005,7 @@ async function watchCycle(run: WatchRun): Promise<void> {
     const convCompany = String(conv.company || '');
     if (!convName) continue;
     useAutoChatStore.setState({ watchActiveId: convName });
-    // ⚠️ 本循环（跟聊监听巡检）**不做批次休息**，原因有二（2026-10-03 纠正）：
+    // ⚠️ 本循环（跟聊监听巡检）**不做批次休息**，原因有二（纠正）：
     //   1) 语义不符：`batchRest` 的口径是「每 N 个**岗位**休息」，而这里处理的是**会话巡检**，
     //      计数口径不同，混用会让「连续投递数」虚高；
     //   2) 会双重计数：同一账号级计数已被批量投递循环使用，
@@ -1023,6 +1064,19 @@ async function watchCycle(run: WatchRun): Promise<void> {
 
       // 入口代数（外部 Agent 接管）：生成期间模式切换 → 作废
       const epoch = agentModeEpoch();
+      // 会话相关性闸门（问题 C1）：不是「HR 说话就回」。
+      // 没投过的岗位、贷款/刷单/广告话术的陌生会话一律不回；用户显式开启 replyUnmatched 才放行未匹配会话。
+      // 宁可不回，不可乱回：放行的代价是陌生对话，拒绝的代价只是少回一条。
+      const gate = relevanceGate({
+        matched: Boolean(matched),
+        hrMessage: fp,
+        allowUnmatched: Boolean(c0.chatWatch?.replyUnmatched),
+      });
+      if (!gate.allow) {
+        addChatLog({ level: 'info', stage: 'ai_reply', msg: `跟聊监听：跳过「${convName}」——${gate.detail}` });
+        watchHandled.set(convName, fp); // 记已处理，避免每轮重复判定刷日志
+        continue;
+      }
       const reply = await generateReply({
         hrMessage: fp,
         chatHistory: Array.isArray(open.history) ? open.history : undefined,
@@ -1071,7 +1125,7 @@ async function watchCycle(run: WatchRun): Promise<void> {
         continue;
       }
 
-      // 通知参数（P1-4）：会话名即 HR 名（工作台岗位按 recruiterName/company 归一匹配，点通知能高亮到同一张卡）
+      // 通知参数：会话名即 HR 名（工作台岗位按 recruiterName/company 归一匹配，点通知能高亮到同一张卡）
       const notifyBase = {
         convKey: hrReplyConvKey(convName, convCompany),
         conversation: convName,
@@ -1097,7 +1151,9 @@ async function watchCycle(run: WatchRun): Promise<void> {
         continue;
       }
       // 无需回复（系统提示 / 表情 / 无实质内容）：只记指纹，避免下一轮重复调用 AI
-      if (!reply.text) {
+      // （asText 兜住「AI 返回结构化对象」的情况：取不到文本同样按无实质内容处理，绝不发对象）
+      const watchReplyText = asText(reply.text);
+      if (!watchReplyText.trim()) {
         watchHandled.set(convName, fp);
         if (matched) useDataStore.getState().updatePending(matched.id, { hrRepliedFingerprint: fp });
         addChatLog({
@@ -1115,8 +1171,8 @@ async function watchCycle(run: WatchRun): Promise<void> {
       addChatLog({
         level: reply.method === 'ai' ? 'info' : 'warn',
         stage: 'ai_reply', jobTitle: matched?.job?.title || convName, company: convCompany,
-        msg: reportReplyText(open.hrLastMessage, reply.text, reply.method, reply.warning),
-        errorDetail: reply.text,
+        msg: reportReplyText(open.hrLastMessage, watchReplyText, reply.method, reply.warning),
+        errorDetail: watchReplyText,
       });
       if (reply.interview) {
         if (matched) markProgress(matched.id, 'interview_scheduled');
@@ -1134,7 +1190,8 @@ async function watchCycle(run: WatchRun): Promise<void> {
       const send = await camoufoxChatWatch('send', {
         name: open.name || convName,
         company: open.company || convCompany,
-        text: reply.text,
+        // 必须取文本：AI 有时返回结构化对象，直接透传会把「[object Object]」发给真实 HR（事故 A2）
+        text: watchReplyText,
       });
       if (handleWatchStopCode(run, send.code, send.message || '', conv)) return;
       if (send.ok && send.sent) {
@@ -1221,7 +1278,7 @@ function watchLoop(run: WatchRun): void {
           /* 忽略关闭异常 */
         }
       }
-      // 审查 #32：下面两行**同样必须按代际守卫**（同块前两行有守卫、这两行原本没有）。
+      // 下面两行**同样必须按代际守卫**（同块前两行有守卫、这两行原本没有）。
       // 旧 run 的 finally 若无条件清空，会把**新 run** 的共享状态一起抹掉：
       //   ① `watchHandled` 是「已回复过这条 HR 消息」的内存去重表（无对应 pending 项时是唯一防线）
       //      → 清掉后新 run 可能重复回复同一条消息；
@@ -1306,7 +1363,7 @@ export const useAutoChatStore = create<AutoChatState>((set) => ({
     const run: EngineRun = { token: ++nextRunToken, processedIds: new Set<string>(), cancelRequested: false, retryAfter: new Map() };
     currentRun = run; // 建立互斥（busy）：单一真值，null = 空闲
     const cfg = useSettingsStore.getState().config;
-    // 预算同步到共享 pacer（内部夹到 SAFETY_LIMITS.MAX_ACTIONS_PER_MINUTE 硬上限；见审查 #22/#73）。
+    // 预算同步到共享 pacer（内部夹到 SAFETY_LIMITS.MAX_ACTIONS_PER_MINUTE 硬上限/#73）。
     // 注意：批次休息计数**不再随本轮重置** —— 它是跨引擎的账号级累计，只在真正休息完成后归零，
     // 否则任一引擎起跑都会把另一引擎的累计清零（原「每轮重置」在双引擎并行下必然互相踩）。
     sharedPacer(cfg.maxActionsPerMinute);
@@ -1400,13 +1457,13 @@ export const useAutoChatStore = create<AutoChatState>((set) => ({
           const eligible = allEligible.filter((p) => pfKey(p) === topPfKey);
           const item = eligible[0];
 
-          // —— 消费前守卫（P03：冷却/每日上限/单轮上限这些非「实际发送」的判定，
+          // —— 消费前守卫（冷却/每日上限/单轮上限这些非「实际发送」的判定，
           //    必须在 claimDelivery + run.processedIds.add 之前执行，否则会把整队列预占却一条不发，
           //    守卫放行后这些岗位才会被 processedIds 排除 → 不会永久空轮询）——
           const nowCfg = useSettingsStore.getState().config;
           // B1：冷却/每日上限/首条验收/风控这些内部退出路径不置空 currentRun，
           //    直接 break 由 finally 正常复位 chatRunning（否则 chatRunning 卡死、start() 被拦死）。
-          // 审查 #23：判定收敛到 safety.checkDeliveryGuards，与单条「沟通」(chatOne) 共用同一实现 ——
+          // 判定收敛到 safety.checkDeliveryGuards，与单条「沟通」(chatOne) 共用同一实现 ——
           // 活跃时段权威在 activityWindow.ts（保护对象是**账号**，两个引擎必须同口径，
           // 否则「关掉工作台、只跑自动沟通」就能在凌晨 3 点持续作业）；与工作台同样采取
           // 「中止本轮 + 告知恢复时刻」而非等待（最长要等十几小时，不能阻塞界面）。
@@ -1429,7 +1486,7 @@ export const useAutoChatStore = create<AutoChatState>((set) => ({
           }
 
 
-          // 走到这里才真正要发送 → 才认领占位锁并记入 processedIds（B1/P03；多平台：锁带平台前缀）
+          // 走到这里才真正要发送 → 才认领占位锁并记入 processedIds（B1/；多平台：锁带平台前缀）
           const itemPlatformKey = String(item.job?.platform || 'boss');
           if (!claimDelivery(item.id, itemPlatformKey)) {
             // 已被其他引擎认领投递，本轮跳过（交给认领方），下周期若被释放则重新纳入
@@ -1508,7 +1565,7 @@ export const useAutoChatStore = create<AutoChatState>((set) => ({
       return;
     }
     item = current;
-    // 审查 #23：单条「沟通」（工作台单卡按钮 / 控制桥 auto.chatOne）原先**只做重入保护** ——
+    // 单条「沟通」（工作台单卡按钮 / 控制桥 auto.chatOne）原先**只做重入保护** ——
     // 冷却期内、活跃时段外、已达当日或平台上限时点它仍会真实发送，账号级保护被整条绕过。
     // 现复用批量路径的同一守卫（safety.checkDeliveryGuards，唯一权威），命中即记录原因并中止本次发送。
     const preCfg = useSettingsStore.getState().config;
@@ -1563,8 +1620,8 @@ export const useAutoChatStore = create<AutoChatState>((set) => ({
 
   setWatch: (on) => {
     if (on) {
-      // hrAutoReply=false（2026-12-10 reopen）：监听的本职就是自动回复，总开关关闭时拒绝启动。
-      // 覆盖 UI 外入口（控制桥 / 状态恢复等）；UI 侧提示见 AutoChat.handleToggleWatch。
+      // 总开关关闭时拒绝启动：跟聊监听的意义就是自动回 HR，关掉后开它只会空转烧内存；
+      // 覆盖 UI 外入口（控制桥 / 状态恢复等），UI 侧提示见 AutoChat.handleToggleWatch。
       if (useSettingsStore.getState().config.hrAutoReply === false) {
         useRuntimeLogsStore.getState().addChatLog({
           level: 'warn',
@@ -1598,7 +1655,7 @@ export const useAutoChatStore = create<AutoChatState>((set) => ({
   stop: () => {
     // 作废进行中的批量循环并释放互斥（currentRun = null；token 单调递增无需额外递增）
     const run = currentRun;
-    if (run) run.cancelRequested = true; // P04：通知进行中的发送取消（发送前检查，已发出则无法撤回）
+    if (run) run.cancelRequested = true; // 通知进行中的发送取消（发送前检查，已发出则无法撤回）
     currentRun = null;
     // 同时停止「AI 跟聊监听」并关闭常驻会话页（同一停止按钮覆盖两个后台任务）
     if (currentWatch) {

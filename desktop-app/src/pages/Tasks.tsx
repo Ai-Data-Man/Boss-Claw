@@ -6,8 +6,10 @@
  * - 岗位记录列表（taskJobs 记录：优先序、目标 HR、附件水印、已投递/失败处理等）
  * - 岗位详情预览（选中岗位的目标 HR/附件/打招呼语编辑等，视文件内实现）
  */
-import { useMemo, useState } from 'react';
-import { Button, Card, Checkbox, Modal, Progress, Segmented, Select, Space, Tag, Tooltip, Typography, message } from 'antd';
+import { useEffect, useMemo, useState } from 'react';
+import { Button, Card, Checkbox, DatePicker, Input, Modal, Progress, Segmented, Select, Space, Tag, Tooltip, Typography, message } from 'antd';
+import dayjs from 'dayjs';
+import type { Dayjs } from 'dayjs';
 import {
   ReloadOutlined,
   EyeOutlined,
@@ -24,6 +26,7 @@ import {
   UndoOutlined,
   StarFilled,
   StarOutlined,
+  CalendarOutlined,
 } from '@ant-design/icons';
 import { useDataStore } from '@/store/useDataStore';
 import { useRuntimeLogsStore } from '@/store/useRuntimeLogsStore';
@@ -41,6 +44,10 @@ import WatchlistPanel from '@/components/WatchlistPanel';
 import WatchlistButton from '@/components/WatchlistButton';
 import { cleanTitle, cleanSalary } from '@/lib/bossclaw/jobDisplay';
 import { detectWorkSchedule } from '@/lib/bossclaw/workSchedule';
+import {
+  describeInterview, countdownText, upcomingInterviews,
+  type InterviewMode, type InterviewPlan,
+} from '@/lib/bossclaw/interviewSchedule';
 import { fitLevelLabel } from '@/lib/bossclaw/fitLevel';
 import type { FitLevel } from '@/lib/bossclaw/fitLevel';
 import { EmptyState } from '@/components/feedback';
@@ -134,8 +141,8 @@ export default function Tasks() {
   const profile = useDataStore((s) => s.profile);
   const updatePending = useDataStore((s) => s.updatePending);
   const setPending = useDataStore((s) => s.setPending);
-  const removePending = useDataStore((s) => s.removePending);
-  const removePendingMany = useDataStore((s) => s.removePendingMany);
+  const softRemovePendingMany = useDataStore((s) => s.softRemovePendingMany);
+  const restoreRecentlyDeleted = useDataStore((s) => s.restoreRecentlyDeleted);
   const updateTaskRun = useDataStore((s) => s.updateTaskRun);
   const removeTaskRun = useDataStore((s) => s.removeTaskRun);
   const addLog = useRuntimeLogsStore((s) => s.addLog);
@@ -148,6 +155,59 @@ export default function Tasks() {
   const [showIgnored, setShowIgnored] = useState(false);
   // 匹配点 / 缺口「查看全部」弹窗（展示完整内容 + 缺口匹配说明）
   const [detailModal, setDetailModal] = useState<{ kind: 'match' | 'gap'; item: PendingItem } | null>(null);
+
+  // ===== 面试日程（2026-12-12）：时间/方式/地点/备注 + 近 7 天「即将面试」分组 =====
+  // 提醒本身在 App 里每分钟跑一次（前一天 20:00 / 提前 1 小时），这里只负责录入与展示。
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNowTick(Date.now()), 30_000);
+    return () => clearInterval(t);
+  }, []);
+  const upcoming = useMemo(() => upcomingInterviews(pending, nowTick, 7), [pending, nowTick]);
+  const [ivTarget, setIvTarget] = useState<PendingItem | null>(null);
+  const [ivAt, setIvAt] = useState<Dayjs | null>(null);
+  const [ivMode, setIvMode] = useState<InterviewMode>('video');
+  const [ivPlace, setIvPlace] = useState('');
+  const [ivNote, setIvNote] = useState('');
+
+  const openInterview = (p: PendingItem) => {
+    const cur = p.interview;
+    setIvTarget(p);
+    setIvAt(cur?.at ? dayjs(cur.at) : null);
+    setIvMode(cur?.mode || 'video');
+    setIvPlace(cur?.place || '');
+    setIvNote(cur?.note || '');
+  };
+  const saveInterview = () => {
+    if (!ivTarget) return;
+    if (!ivAt) { message.warning('请选择面试时间'); return; }
+    const prev = ivTarget.interview;
+    const plan: InterviewPlan = {
+      at: ivAt.valueOf(),
+      mode: ivMode,
+      place: ivPlace.trim() || undefined,
+      note: ivNote.trim() || undefined,
+      createdAt: prev?.createdAt || Date.now(),
+      updatedAt: Date.now(),
+    };
+    // 改约：时间变了就把两个提醒标记清掉，按新时间重新计时；只改地点/备注则保留
+    if (prev && prev.at !== plan.at) {
+      plan.remindedDayAt = undefined;
+      plan.remindedHourAt = undefined;
+    } else if (prev) {
+      plan.remindedDayAt = prev.remindedDayAt;
+      plan.remindedHourAt = prev.remindedHourAt;
+    }
+    updatePending(ivTarget.id, { interview: plan });
+    message.success(prev && prev.at !== plan.at ? '已改约，提醒按新时间重新计时' : '已保存面试日程');
+    setIvTarget(null);
+  };
+  const clearInterview = () => {
+    if (!ivTarget) return;
+    updatePending(ivTarget.id, { interview: undefined });
+    message.success('已清除面试日程');
+    setIvTarget(null);
+  };
 
   const isHiddenStatus = (status: PendingStatus) => status === 'ignored' || status === 'skipped';
 
@@ -187,7 +247,7 @@ export default function Tasks() {
     () =>
       rerankPending(pending, config).filter((p) => {
         if (p.status === 'watchlisted') return false;
-        if (filter !== 'all' && p.status !== filter) return false;
+        if (filter !== 'all') return p.status === filter;
         // 「全部」只展示尚未投递的岗位（与工作台同口径）：sent 是终态，混进总览会让列表越用越长。
         // 已投递记录完整保留，可通过「已投递」筛选单独查看、逐条删除或一次清理。
         if (filter === 'all' && p.status === 'sent') return false;
@@ -276,30 +336,74 @@ export default function Tasks() {
     recomputeStats();
   };
 
-  // ===== 终态岗位删除（终态清理）=====
-  // sent / failed / skipped / ignored 都是终态：重试/忽略/跳过对它们无意义或无入口，
-  // 删除口径（2026-12-07 用户确认）：只有「确认过」的岗位（待投递 approved / 投递中 approved_queue，
-  // 它们的出口是「撤回」）不可删；其余（待确认/已投递/失败/已跳过/已忽略）随时可单删或批删。
+  // 「投递中」的撤回出口：此前 approved_queue 被当成终态（重试/忽略/跳过全 disabled），
+  // 一旦前置校验没过（缺画像 / 方向未确认 / 引擎未就绪 / 今日已达上限），岗位就永久卡在
+  // 「正在投递队列中」，唯一出路是删除 —— 用户既不知道原因，也丢掉了这个岗位。
+  // 现在给「撤回」：退回待确认，用户可补画像/开引擎后再确认；不影响平台上已发生的投递。
+  const onRevertQueued = (p: PendingItem) => {
+    Modal.confirm({
+      title: '撤回该岗位，退回「待确认」？',
+      content: '撤回只把它移出本地投递队列，不会取消平台上已经发生的投递；若这一单正在发送，仍可能完成。',
+      okText: '撤回',
+      cancelText: '取消',
+      onOk: () => {
+        updatePending(p.id, { status: 'pending', error: '' });
+        addLog('info', `已从投递队列撤回：${cleanTitle(p.job?.title, p.job?.salary)}`);
+        message.success('已撤回，退回「待确认」');
+        recomputeStats();
+      },
+    });
+  };
+
+  // ===== 可删岗位删除 =====
+  // 删除口径：只有「确认过」的岗位（待投递 approved / 投递中 approved_queue，它们的出口是
+  // 「撤回」）不可删；其余（待确认/已投递/失败/已跳过/已忽略）随时可单删或批删。
   // 删除仅移除本地记录，不影响已发出的招呼语与平台上的真实投递。
   const DELETABLE_STATUSES = ['pending', 'sent', 'failed', 'skipped', 'ignored'];
   const onDeleteItem = (p: PendingItem) => {
     if (!DELETABLE_STATUSES.includes(p.status)) { message.warning('已确认入队（待投递 / 投递中）的岗位不可删除，可先「撤回」再删'); return; }
-    // 用 Modal.confirm 而非 Popconfirm（2026-12-07）：Popconfirm 走 rc-trigger 弹层定位，系统开启
-    // 「减少动画」时确认框停在屏幕外（同「删除任务」按钮的根因，见弹层错位任务档案）——
-    // 用户点删除毫无反馈，表现为「投递失败的岗位删不了」。
+    // 用 Modal.confirm 而非 Popconfirm：Popconfirm 走 rc-trigger 弹层定位，系统开启「减少动画」时
+    // 确认框停在屏幕外 —— 用户点删除毫无反馈，表现为「岗位删不了」。改为居中模态确认。
     Modal.confirm({
       title: `删除岗位记录「${cleanTitle(p.job?.title, p.job?.salary)}」？`,
-      content: `仅删除本地记录（${STATUS_COLOR[p.status]?.label || p.status}），不影响已发出的招呼语与平台上的实际投递；删除后相关计数同步减少。`,
+      content: `仅删除本地记录（${STATUS_COLOR[p.status]?.label || p.status}），不影响已发出的招呼语与平台上的实际投递；删除后相关计数同步减少，8 秒内可撤销。`,
       okText: '确认删除',
       okButtonProps: { danger: true },
       cancelText: '取消',
       onOk: () => {
-        removePending(p.id);
+        deleteWithUndo([p.id], '已删除岗位记录');
         addLog('warn', `已删除岗位记录（${STATUS_COLOR[p.status]?.label || p.status}）：${cleanTitle(p.job?.title, p.job?.salary)}${p.job?.company ? ` @ ${p.job.company}` : ''}`);
-        message.success('已删除该岗位记录');
         recomputeStats();
       },
     });
+  };
+
+  // 删除走可撤销缓冲（与工作台同口径）：先入 recentlyDeleted 再出队，8 秒内可恢复
+  const deleteWithUndo = (ids: string[], label: string) => {
+    const n = softRemovePendingMany(ids);
+    if (!n) return 0;
+    const key = `undo-delete-task-${Date.now()}`;
+    message.open({
+      key,
+      type: 'success',
+      duration: 8,
+      content: (
+        <span>
+          {label}（{n} 条）
+          <a
+            style={{ marginLeft: 8 }}
+            onClick={() => {
+              const back = restoreRecentlyDeleted();
+              message.destroy(key);
+              message.success(`已恢复 ${back} 条岗位记录`);
+            }}
+          >
+            撤销
+          </a>
+        </span>
+      ),
+    });
+    return n;
   };
 
   // 批量清理：推广到所有可删状态筛选（原来仅「已投递」）；approved/approved_queue 筛选下不显示。
@@ -316,9 +420,9 @@ export default function Tasks() {
       okButtonProps: { danger: true },
       cancelText: '取消',
       onOk: () => {
-        removePendingMany(items.map((p) => p.id));
-        addLog('warn', `已清理 ${items.length} 个「${statusLabel}」岗位记录`);
-        message.success(`已清理 ${items.length} 个「${statusLabel}」岗位`);
+        deleteWithUndo(items.map((p) => p.id), '已清理已投递记录');
+        addLog('warn', `已清理 ${items.length} 个已投递岗位记录`);
+        message.success(`已清理 ${items.length} 个已投递岗位`);
         recomputeStats();
       },
     });
@@ -378,10 +482,7 @@ export default function Tasks() {
       message.warning('该任务正在执行中，请先在工作台停止采集后再删除');
       return;
     }
-    // 用 Modal.confirm 而非 Popconfirm（2026-12-06）：Popconfirm 走 rc-trigger 的弹层定位，
-    // 系统开启「减少动画」时其 ready 标志会卡在 false，确认框停在屏幕外（left:-1000vw）——
-    // 用户点删除毫无反馈。外部事后修补位置不可行（rc-trigger 每帧以默认值重写），故改为居中
-    // 模态确认；与「删除定时任务」（ScheduleTasks.onDelete）同构。
+    // 居中 Modal.confirm（Popconfirm 在「减少动画」下弹层会跑到屏幕外，点了没反应）
     Modal.confirm({
       title: `删除任务「${taskLabelOf(t)}」？`,
       content: '仅移除这条任务记录，不影响已采集的岗位与投递进度。',
@@ -402,7 +503,7 @@ export default function Tasks() {
     });
   };
 
-  // ===== 执行任务列表批量删除（2026-12-08）：勾选 + 全选 + 批删 =====
+  // ===== 执行任务列表批量删除：勾选 + 全选 + 批删 =====
   // 任务卡随采集组合累积（cr_*），逐条删确认成本高。执行中/排队中不可勾选（删除需先停止采集）；
   // 批删确认期间任务可能开始执行，onOk 内逐条复检，执行中的自动跳过（与单删同守卫）。
   const [checkedRuns, setCheckedRuns] = useState<Set<string>>(new Set());
@@ -471,6 +572,37 @@ export default function Tasks() {
           <Button type="primary" className="btn-uniform" icon={<RocketOutlined />} onClick={() => setRoute('workbench')}>去工作台</Button>
         </div>
       </div>
+
+      {/* 即将面试（7 天内）：面试时间一录进来就有落点，不用自己记日历 */}
+      {upcoming.length > 0 && (
+        <Card
+          size="small"
+          style={{ marginBottom: 16 }}
+          title={
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <CalendarOutlined style={{ color: 'var(--brand)' }} />
+              <span>即将面试（7 天内 {upcoming.length} 场）</span>
+            </div>
+          }
+        >
+          {upcoming.map(({ item, plan, inDays }) => (
+            <div key={item.id} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '7px 0', flexWrap: 'wrap' }}>
+              <Tag color={inDays === 0 ? 'red' : 'gold'} style={{ margin: 0 }}>
+                {inDays === 0 ? '今天' : inDays === 1 ? '明天' : `${inDays} 天后`}
+              </Tag>
+              <span style={{ fontWeight: 600, fontSize: 13 }}>{describeInterview(plan, nowTick)}</span>
+              <span style={{ fontSize: 13 }}>
+                {cleanTitle(item.job?.title, item.job?.salary)}
+                {item.job?.company ? ` @ ${item.job.company}` : ''}
+              </span>
+              <span style={{ fontSize: 12, opacity: 0.7 }}>还有 {countdownText(plan, nowTick)}</span>
+              {plan.place ? <span style={{ fontSize: 12, opacity: 0.7 }}>{plan.place}</span> : null}
+              <span style={{ flex: 1 }} />
+              <Button size="small" onClick={() => openInterview(item)}>改约</Button>
+            </div>
+          ))}
+        </Card>
+      )}
 
       {/* 任务列表卡片 */}
       <Card
@@ -906,6 +1038,16 @@ export default function Tasks() {
                     <Button size="small" className="task-ghost-btn" icon={p.starred ? <StarFilled style={{ color: '#faad14' }} /> : <StarOutlined />} onClick={() => updatePending(p.id, { starred: !p.starred })} />
                   </Tooltip>
                   <WatchlistButton item={p} />
+                  <Tooltip title={p.interview ? `已约：${describeInterview(p.interview, nowTick)}` : '录入面试时间，到点前会提醒两次'}>
+                    <Button
+                      size="small"
+                      className="task-ghost-btn"
+                      icon={<CalendarOutlined />}
+                      onClick={() => openInterview(p)}
+                    >
+                      {p.interview ? '改约' : '约面'}
+                    </Button>
+                  </Tooltip>
                   <Tooltip title={JOB_ACTION_TIPS.retry}>
                     <Button size="small" className="task-ghost-btn" icon={<ReloadOutlined />} onClick={() => onRetry(p.id)} disabled={isTerminalForActions(p.status)}>
                       重试
@@ -949,9 +1091,16 @@ export default function Tasks() {
                       </Button>
                     </Space>
                   ) : p.status === 'approved_queue' ? (
-                    <span className="task-status-hint task-status-hint--queued">
-                      <span className="task-hint-dot" /> 正在投递队列中
-                    </span>
+                    <Space size={8}>
+                      <Tooltip title="长时间停在这里通常是投递前置校验没过（缺职业画像 / 方向未确认 / 引擎未就绪 / 今日已达上限）。撤回后退回「待确认」，补齐条件再确认即可。">
+                        <span className="task-status-hint task-status-hint--queued">
+                          <span className="task-hint-dot" /> 正在投递队列中
+                        </span>
+                      </Tooltip>
+                      <Button size="small" className="task-ghost-btn" icon={<UndoOutlined />} onClick={() => onRevertQueued(p)}>
+                        撤回
+                      </Button>
+                    </Space>
                   ) : p.status === 'sent' ? (
                     <span className="task-status-hint task-status-hint--sent">
                       ✓ 已投递完成
@@ -1035,6 +1184,71 @@ export default function Tasks() {
             ) : null}
           </>
         )}
+      </Modal>
+
+      {/* 面试日程录入 / 改约：改时间会重置两次提醒标记（按新时间重新计时） */}
+      <Modal
+        title={ivTarget?.interview ? '面试改约' : '录入面试日程'}
+        open={Boolean(ivTarget)}
+        onCancel={() => setIvTarget(null)}
+        width={460}
+        footer={[
+          <Button
+            key="clear"
+            danger
+            disabled={!ivTarget?.interview}
+            onClick={clearInterview}
+          >
+            清除日程
+          </Button>,
+          <Button key="cancel" onClick={() => setIvTarget(null)}>取消</Button>,
+          <Button key="save" type="primary" onClick={saveInterview}>保存</Button>,
+        ]}
+      >
+        {ivTarget ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div style={{ fontSize: 13, opacity: 0.75 }}>
+              {cleanTitle(ivTarget.job?.title, ivTarget.job?.salary)}
+              {ivTarget.job?.company ? ` @ ${ivTarget.job.company}` : ''}
+            </div>
+            <div>
+              <div style={{ fontSize: 12, opacity: 0.7, marginBottom: 4 }}>面试时间（本地时间）</div>
+              <DatePicker
+                showTime={{ format: 'HH:mm' }}
+                format="YYYY-MM-DD HH:mm"
+                value={ivAt}
+                onChange={(v) => setIvAt(v)}
+                style={{ width: '100%' }}
+                placeholder="选择日期与时间"
+                allowClear={false}
+              />
+            </div>
+            <div>
+              <div style={{ fontSize: 12, opacity: 0.7, marginBottom: 4 }}>面试方式</div>
+              <Segmented
+                value={ivMode}
+                onChange={(v) => setIvMode(v as InterviewMode)}
+                options={([
+                  ['video', '视频'],
+                  ['onsite', '现场'],
+                  ['phone', '电话'],
+                  ['unknown', '未定'],
+                ] as Array<[InterviewMode, string]>).map(([value, label]) => ({ value, label }))}
+              />
+            </div>
+            <div>
+              <div style={{ fontSize: 12, opacity: 0.7, marginBottom: 4 }}>地点 / 会议链接（可选）</div>
+              <Input value={ivPlace} onChange={(e) => setIvPlace(e.target.value)} placeholder="如：3 号楼 2 层会议室 / 腾讯会议链接" />
+            </div>
+            <div>
+              <div style={{ fontSize: 12, opacity: 0.7, marginBottom: 4 }}>备注（可选）</div>
+              <Input value={ivNote} onChange={(e) => setIvNote(e.target.value)} placeholder="如：带上作品集 / 先做笔试" />
+            </div>
+            <div style={{ fontSize: 12, opacity: 0.6 }}>
+              会在前一天 20:00 与面试前 1 小时各提醒一次（同一场只提醒一次）；改约后按新时间重新计时。
+            </div>
+          </div>
+        ) : null}
       </Modal>
     </div>
   );

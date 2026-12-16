@@ -150,7 +150,7 @@ export const electronApi = {
     preloadPath: (): string => (api() as { webviewPreload?: string }).webviewPreload || '',
   },
 
-  // 本地桥（OpenClaw）访问令牌：随机生成、存于 ~/.bossclaw/bridge-token（C-2）
+  // 本地桥（OpenClaw）访问令牌：随机生成、存于 ~/.bossclaw/bridge-token
   bridge: {
     token: async (): Promise<string> => {
       try {
@@ -219,9 +219,10 @@ export const electronApi = {
     },
   },
 
-  // P05：LLM 主进程代理（主进程 Node fetch 转发，规避渲染层 CORS）
-  // caPem（2026-12-05）：模型配置里的自签名网关 CA 证书（PEM 文本），非空时主进程以它为附加信任锚
-  llmProxy: async (    url: string,
+  // LLM 主进程代理（主进程 Node fetch 转发，规避渲染层 CORS）
+  // caPem：模型配置里的自签名网关 CA 证书（PEM 文本），非空时主进程以它为附加信任锚
+  llmProxy: async (
+    url: string,
     payload: unknown,
     apiKey: string,
     timeoutMs?: number,
@@ -620,7 +621,7 @@ export const electronApi = {
       }
     },
 
-    // ===== 题库（P3：内置库随包只读，用户库写 userData）=====
+    // ===== 题库（内置库随包只读，用户库写 userData）=====
     bankList: async (): Promise<{ ok: boolean; banks: BankMeta[]; error?: string }> => {
       try {
         const fn = api().mockInterviewBankList;
@@ -772,7 +773,7 @@ export const electronApi = {
       }
     },
 
-    // ===== 语音（P2：本地 Kokoro 朗读）=====
+    // ===== 语音（本地 Kokoro 朗读）=====
     speechStatus: async (): Promise<SpeechStatus> => {
       try {
         const fn = api().mockInterviewSpeechStatus;
@@ -910,7 +911,7 @@ export const electronApi = {
         return { ok: false, error: (e as Error).message };
       }
     },
-    // ===== 克隆音色（P4-B：参考音频存 userData/speech/voices）=====
+    // ===== 克隆音色（参考音频存 userData/speech/voices）=====
     voiceList: async (): Promise<{ ok: boolean; voices: CustomVoice[]; error?: string }> => {
       try {
         const fn = api().mockInterviewVoiceList;

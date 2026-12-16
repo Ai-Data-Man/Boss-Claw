@@ -106,11 +106,11 @@ try {
 
   // ===== D1–D5 BOSS 隐身采集 JD 补齐（Python 侧）=====
   const py = readFileSync(join(root, 'camoufox', 'camoufox_server.py'), 'utf8');
-  ok('D1 fill_boss_jd 走 card.json securityId 通道取 postDescription', /def fill_boss_jd\(page, raw_jobs\)/.test(py) && /job\/card\.json\?securityId=\{quote\(sec, safe=''\)\}/.test(py) && /card\.get\('postDescription'\)/.test(py));
+  ok('D1 fill_boss_jd 走 card.json 通道取 postDescription（securityId→encryptJobId 双候选）', /def fill_boss_jd\(page, raw_jobs\)/.test(py) && /def _boss_card_queries\(j: dict\) -> list/.test(py) && /card\.json\?\{qs\}/.test(py) && /card\.get\('postDescription'\)/.test(py));
   ok('D1 search_jobs 在页面会话内调用（with 块内、成功码才补）', /if last_code in \(0, None\) and all_jobs:\s*\n\s*fill_boss_jd\(page, all_jobs\)/.test(py));
   ok('D2 三档护栏：总量上限 / 连续失败熔断 / 间隔节流 / 9000 截断', /JD_FILL_MAX_PER_RUN = 300/.test(py) && /JD_FILL_FAIL_STREAK = 4/.test(py) && /JD_FILL_DESCRIPTION_MAX = 9000/.test(py) && /human_sleep\(JD_FILL_GAP_SECONDS/.test(py));
-  ok('D3 失败静默不阻断（异常只计数不抛出）', /def fill_boss_jd[\s\S]*?except Exception:\s*\n\s*streak \+= 1/.test(py));
-  ok('D4 已有 jobDesc / 无 securityId 跳过', /if not sec or str\(j\.get\('jobDesc'\) or ''\)\.strip\(\):\s*\n\s*continue/.test(py));
+  ok('D3 失败静默不阻断（异常只计数不抛出）', /def fill_boss_jd[\s\S]*?except Exception:\s*\n\s*continue[\s\S]*?else:\s*\n\s*streak \+= 1/.test(py));
+  ok('D4 已有 jobDesc / 无任何卡片标识跳过', /if str\(j\.get\('jobDesc'\) or ''\)\.strip\(\):\s*\n\s*continue[\s\S]*?queries = _boss_card_queries\(j\)\s*\n\s*if not queries:\s*\n\s*continue/.test(py));
   ok('D5 hrActive 回填并进 format_jobs 输出', /j\['hrActive'\] = str\(card\.get\('activeTimeDesc'\) or ''\)\.strip\(\)/.test(py) && /"hrActive": j\.get\('hrActive', ''\)/.test(py));
   ok('D5 hrActive 透传到渲染层（CamoufoxJob 类型 + camoufoxJobToMeta）', /hrActive\?: string/.test(camoufox) && /hrActive: j\.hrActive \|\| ''/.test(wb));
 
