@@ -37,6 +37,8 @@ import { viewChannelFor } from '@/lib/bossclaw/engineRouting';
 import { pendingStatusMeta } from '@/lib/bossclaw/taskState';
 import { jobCardStatus, scoreChip, JOB_ACTION_TIPS } from '@/lib/bossclaw/statusMeta';
 import PlatformChip from '@/components/PlatformChip';
+import WatchlistPanel from '@/components/WatchlistPanel';
+import WatchlistButton from '@/components/WatchlistButton';
 import { cleanTitle, cleanSalary } from '@/lib/bossclaw/jobDisplay';
 import { detectWorkSchedule } from '@/lib/bossclaw/workSchedule';
 import { fitLevelLabel } from '@/lib/bossclaw/fitLevel';
@@ -47,6 +49,7 @@ import type { JobPlatform, MatchDimensionEvidence, PendingItem, PendingStatus, T
 const { Text } = Typography;
 
 const STATUS_COLOR: Record<string, { color: string; label: string }> = {
+  watchlisted: { color: 'gold', label: '关注暂存' },
   approved: { color: 'blue', label: '待投递' },
   approved_queue: { color: 'cyan', label: '投递中' },
   pending: { color: 'gold', label: '待确认' },
@@ -183,6 +186,7 @@ export default function Tasks() {
   const list = useMemo(
     () =>
       rerankPending(pending, config).filter((p) => {
+        if (p.status === 'watchlisted') return false;
         if (filter !== 'all' && p.status !== filter) return false;
         // 「全部」只展示尚未投递的岗位（与工作台同口径）：sent 是终态，混进总览会让列表越用越长。
         // 已投递记录完整保留，可通过「已投递」筛选单独查看、逐条删除或一次清理。
@@ -205,8 +209,10 @@ export default function Tasks() {
       if (p.status === 'sent') return false;
       return showIgnored || !isHiddenStatus(p.status);
     });
+    const held = pending.filter((p) => p.status === 'watchlisted');
     const counts = new Map<string, number>();
-    for (const p of base) {
+    const citiesSource = [...base.filter((p) => p.status !== 'watchlisted'), ...held];
+    for (const p of citiesSource) {
       const c = cityOf(p);
       counts.set(c, (counts.get(c) || 0) + 1);
     }
@@ -216,7 +222,7 @@ export default function Tasks() {
   }, [pending, config, filter, showIgnored]);
 
   const counts = useMemo(() => {
-    const active = pending.filter((p) => p.status !== 'sent');
+    const active = pending.filter((p) => p.status !== 'sent' && p.status !== 'watchlisted');
     return {
       all: showIgnored ? active.length : active.filter((p) => !isHiddenStatus(p.status)).length,
       pending: pending.filter((p) => p.status === 'pending').length,
@@ -574,6 +580,9 @@ export default function Tasks() {
         )}
       </Card>
 
+      <WatchlistPanel onOpen={(job) => openDetailByEngine(job)} items={pending.filter((p) =>
+        p.status === 'watchlisted' && (!cityFilter || cityOf(p) === cityFilter) && (!onlyStarred || p.starred))} />
+
       {/* 岗位筛选工具栏 */}
       <Card size="small" style={{ marginBottom: 16 }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
@@ -896,6 +905,7 @@ export default function Tasks() {
                   <Tooltip title={p.starred ? '取消重点关注' : '标记为重点关注'}>
                     <Button size="small" className="task-ghost-btn" icon={p.starred ? <StarFilled style={{ color: '#faad14' }} /> : <StarOutlined />} onClick={() => updatePending(p.id, { starred: !p.starred })} />
                   </Tooltip>
+                  <WatchlistButton item={p} />
                   <Tooltip title={JOB_ACTION_TIPS.retry}>
                     <Button size="small" className="task-ghost-btn" icon={<ReloadOutlined />} onClick={() => onRetry(p.id)} disabled={isTerminalForActions(p.status)}>
                       重试

@@ -4,6 +4,7 @@ import { decodeSalaryDigits } from './jobDisplay';
 
 const STATUS_LABELS: Record<PendingItem['status'], string> = {
   pending: '待确认',
+  watchlisted: '关注暂存',
   approved: '待投递',
   approved_queue: '投递中',
   sent: '已投递',

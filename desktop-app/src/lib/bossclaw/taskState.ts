@@ -70,6 +70,8 @@ export function pendingStatusMeta(
   platform?: JobPlatform | null
 ): { label: string; progress: number } {
   switch (status) {
+    case 'watchlisted':
+      return { label: '关注暂存（暂不投递）', progress: 60 };
     case 'approved':
       return { label: '等待工作台投递', progress: 80 };
     case 'pending':

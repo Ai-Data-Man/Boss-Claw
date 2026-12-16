@@ -74,6 +74,8 @@ import { shouldPreferStealthChannel, viewChannelFor } from '@/lib/bossclaw/engin
 import { claimDelivery, isDeliveryClaimed, releaseDelivery } from '@/lib/bossclaw/deliveryLock';
 import type { JobMeta, PendingItem, TaskRun, TaskStage } from '@/lib/bossclaw/types';
 import { useAutoChatStore } from '@/store/useAutoChatStore';
+import WatchlistPanel from '@/components/WatchlistPanel';
+import WatchlistButton from '@/components/WatchlistButton';
 import { createAnalysisQueue, type AnalysisQueueStats } from '@/lib/bossclaw/analysisQueue';
 
 const { Text } = Typography;
@@ -88,6 +90,7 @@ const TRACKED_STAGES: TaskStage[] = [
 const COMM_PHASE_STAGES: TaskStage[] = ['open_job', 'open_chat', 'verify_chat_target'];
 
 const STATUS_TAG: Record<string, { color: string; label: string }> = {
+  watchlisted: { color: 'gold', label: '关注暂存' },
   pending: { color: 'default', label: '待确认' },
   approved_queue: { color: 'cyan', label: '投递中' },
   approved: { color: 'blue', label: '待投递' },
@@ -2247,6 +2250,7 @@ export default function Workbench() {
     // 队列中同一岗位的招呼语可能已被后续编辑覆盖，故一律从 store 读 live 值，不用闭包里的旧 candidate。
     // 招呼语过短时先暂停自动沟通，避免用空文案走完「打开会话 → 点发送」却什么都发不出去。
     const liveCandidate = useDataStore.getState().pending.find((p) => p.id === candidate.id);
+    if (!liveCandidate || liveCandidate.status !== 'approved_queue') return;
     const greeting = String(liveCandidate?.deliveryGreeting || liveCandidate?.analysis?.greeting || candidate.deliveryGreeting || candidate.analysis?.greeting || '').trim();
     if (pf === 'liepin' && greeting.length < 8) {
       pauseAssist('猎聘招呼语为空或过短，请先补充招呼语再投递');
@@ -2279,6 +2283,7 @@ export default function Workbench() {
         addLog('warn', `已暂停：${candidate.job?.title || '岗位'}（投递动作未下发，岗位仍在投递队列中）`);
         return;
       }
+      if (useDataStore.getState().pending.find((p) => p.id === candidate.id)?.status !== 'approved_queue') return;
       r = await webviewApi.current?.platformApply(url, pf, candidate.job, greeting);
     } catch (e) {
       r = { ok: false, stage: 'failed', error: String((e as Error)?.message || e) };
@@ -2368,6 +2373,7 @@ export default function Workbench() {
     // 岗位停在「投递中」既不投递也不报错（2026-12-08 队列删除与隐身投递路由修复 B3）。
     if (!shouldPreferStealthChannel(cfgC)) return;
     const liveCandidate = useDataStore.getState().pending.find((p) => p.id === candidate.id);
+    if (!liveCandidate || liveCandidate.status !== 'approved_queue') return;
     const greeting = String(liveCandidate?.deliveryGreeting || liveCandidate?.analysis?.greeting || candidate.deliveryGreeting || candidate.analysis?.greeting || '').trim();
     if (!greeting) { pauseAssist('招呼语为空，无法通过 Camoufox 投递，请补充后再试'); return; }
     // BOSS 只需 encryptJobId；非 BOSS 走 Python platform deliver，必须带岗位 url（无 url 服务端拒绝投递）
@@ -2375,40 +2381,38 @@ export default function Workbench() {
     if (!jobId) { pauseAssist('岗位缺少 jobId，无法通过 Camoufox 投递'); return; }
     const jobUrl = pf === 'boss' ? '' : String(candidate.job?.url || '').trim();
     if (pf !== 'boss' && !jobUrl) { pauseAssist('岗位缺少详情链接，无法通过 Camoufox 投递'); return; }
+    if (!claimDelivery(candidate.id, pf)) {
+      addLog('warn', `岗位正由后台「自动沟通」投递，工作台已跳过：${candidate.job?.title || '岗位'}`);
+      setApplyStage(null);
+      if (useAppStore.getState().autoAssist) requestRunNext();
+      return;
+    }
     try {
       deliveryInFlightRef.current = true;
       setApplyStage('open_job');
       addLog('info', `通过 Camoufox 隐身通道投递：${candidate.job?.title || '岗位'}`);
       const st = await camoufoxStatus(pf);
       if (!st.ready) { pauseAssist('Camoufox 引擎未就绪：' + (st.message || '请到设置页检测')); return; }
-      setApplyStage('send_message');
-      // 共享占位锁：若该岗位正被后台「自动沟通」投递，则工作台跳过（交给认领方）
-      if (!claimDelivery(candidate.id, pf)) {
-        addLog('warn', `岗位正由后台「自动沟通」投递，工作台已跳过：${candidate.job?.title || '岗位'}`);
+      const current = useDataStore.getState().pending.find((p) => p.id === candidate.id);
+      if (!current || current.status !== 'approved_queue') {
         setApplyStage(null);
-        recomputeStats();
         if (useAppStore.getState().autoAssist) requestRunNext();
         return;
       }
-      let cfxResult: any;
-      try {
-        // Camoufox 路径没有可并行的页面加载（发送在独立进程内完成），
-        // 因此与串行版本一致：先等满岗位间隔再发送。
-        await awaitDeliveryGap();
-        if (deliveryAbortRef.current) {
-          addLog('warn', `已暂停：${candidate.job?.title || '岗位'}（Camoufox 发送未下发，岗位仍在投递队列中）`);
-          return;
-        }
-        cfxResult = await camoufoxSend(jobId, greeting, cfx0.os, pf, {
-          url: jobUrl,
-          company: candidate.job?.company,
-          recruiterName: candidate.job?.recruiterName,
-          title: candidate.job?.title,
-        });
-      } finally {
-        releaseDelivery(candidate.id, pf);
+      setApplyStage('send_message');
+      // 从准备阶段持有共享锁，直到结果落账；暂存操作不能撤回已开始的发送。
+      await awaitDeliveryGap();
+      if (deliveryAbortRef.current) {
+        addLog('warn', `已暂停：${candidate.job?.title || '岗位'}（Camoufox 发送未下发，岗位仍在投递队列中）`);
+        return;
       }
-      const result = cfxResult;
+      if (useDataStore.getState().pending.find((p) => p.id === candidate.id)?.status !== 'approved_queue') return;
+      const result = await camoufoxSend(jobId, greeting, cfx0.os, pf, {
+        url: jobUrl,
+        company: candidate.job?.company,
+        recruiterName: candidate.job?.recruiterName,
+        title: candidate.job?.title,
+      });
       // 非 BOSS 平台的「已投递」短路（base.py already 状态机：ok+sent+method 尾缀 -already）：
       // 必须先于成功分支判定——它也带 sent=true，但那次「成功」是历史投递，
       // 不该占今天的配额（此前 bug：计成投递成功占用当日名额）。
@@ -2469,6 +2473,7 @@ export default function Workbench() {
       pauseAssist('投递已暂停：Camoufox 投递异常，请人工核对后重试');
       return;
     } finally {
+      releaseDelivery(candidate.id, pf);
       deliveryInFlightRef.current = false;
     }
   };
@@ -2479,6 +2484,7 @@ export default function Workbench() {
     // 不先调 /friend/add.json 官方接口——该接口常因缺少必要参数返回 code 1；DOM 沟通投递自带
     // 文字气泡确认 / 外部网申跳过 / 风控即停，安全性与人工操作口径都更贴合。
     const liveCandidate = useDataStore.getState().pending.find((p) => p.id === candidate.id);
+    if (!liveCandidate || liveCandidate.status !== 'approved_queue') return;
     let finalGreeting = String(liveCandidate?.deliveryGreeting || liveCandidate?.analysis?.greeting || candidate.deliveryGreeting || candidate.analysis?.greeting || '').trim();
     if (!finalGreeting) {
       const fallbackGreetings = useDataStore.getState().greetings || [];
@@ -2534,7 +2540,13 @@ export default function Workbench() {
         domWaitRef.current = settle;
         // 页面加载（waitDomReady）与投递节奏（awaitDeliveryGap）并行，随后才下发 start-apply（domApply）。
         const payload = { job: candidate.job, greeting: finalGreeting };
-        const sendOnce = () => webviewApi.current?.sendInTab?.(domTab, 'start-apply', payload);
+        const sendOnce = () => {
+          if (useDataStore.getState().pending.find((p) => p.id === candidate.id)?.status !== 'approved_queue') {
+            settle('aborted', {}, domTab);
+            return;
+          }
+          webviewApi.current?.sendInTab?.(domTab, 'start-apply', payload);
+        };
         const isChatUrl = (u: string) => /app\.zhipin\.com/i.test(u) || /(\/web\/geek\/chat|\/chat(?:\/|\?|$))/i.test(u);
         void (async () => {
           // 页面就绪探测：与「岗位间隔节流」并行执行（见下方 Promise.all）。
@@ -2968,7 +2980,7 @@ export default function Workbench() {
   const statFailed = deliveryFailedCount;
 
   const isHiddenStatus = (status: string) => status === 'ignored' || status === 'skipped';
-  const rankedAll = useMemo(() => rerankPending(pending, config), [pending, config]);
+  const rankedAll = useMemo(() => rerankPending(pending.filter((p) => p.status !== 'watchlisted'), config), [pending, config]);
   // 「全部」只展示**尚未投递**的岗位：已投递（sent）不混入总览，避免队列越用越长。
   // 已投递数据完整保留在 pending 中，仍可通过「已投递」标签单独查看（见下方 ranked 分支）。
   const activeAll = useMemo(() => rankedAll.filter((p) => p.status !== 'sent'), [rankedAll]);
@@ -3477,6 +3489,7 @@ export default function Workbench() {
             </Button>
           )}
         </div>
+        <WatchlistPanel onOpen={(job) => openJobByEngine(job)} />
         <div className="wb-jobs">
           {ranked.length === 0 ? (
             <div className="soft-block" style={{ padding: '40px 20px', textAlign: 'center' }}>
@@ -3647,6 +3660,7 @@ export default function Workbench() {
                       </div>
                     )}
                     {p.error && <div className="job-error">⚠ {p.error}</div>}
+                    <div className="watchlist-save-row"><WatchlistButton item={p} /></div>
                     <div className="job-actions">
                       {isPending ? (
                         // ===== 待确认：唯一可「确认沟通」的态（无招呼语会被 onApprove 拒绝）=====
