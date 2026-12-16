@@ -547,6 +547,7 @@ export interface JobMeta {
 }
 
 export type PendingStatus =
+  | 'watchlisted'
   | 'approved'
   | 'approved_queue'
   | 'pending'

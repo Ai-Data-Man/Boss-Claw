@@ -3,6 +3,7 @@ import type { PendingItem } from './types';
 
 // 岗位卡状态色条映射
 export function jobCardStatus(p: PendingItem): string {
+  if (p.status === 'watchlisted') return 'st-watchlisted';
   if (p.status === 'sent') return 'st-sent';
   if (p.status === 'opened') return 'st-opened';
   if (p.status === 'failed') return 'st-failed';

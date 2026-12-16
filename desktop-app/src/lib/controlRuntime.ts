@@ -403,14 +403,18 @@ const handlers: Record<string, Handler> = {
   },
   dataPendingAdd: ({ item }) => {
     if (!item || typeof item !== 'object') return { applied: false, message: '缺少待沟通岗位对象 item' };
+    if ((item as PendingItem).status === 'watchlisted') return { applied: false, message: '请使用应用内“特别关注”动作进入暂存，通用新增不接受暂存状态' };
     useDataStore.getState().addPendingItem(item as PendingItem);
     return { applied: true, message: '已加入待沟通岗位' };
   },
   dataPendingUpdate: ({ id, patch }) => {
     const pid = String(id ?? '');
     if (!pid || !patch || typeof patch !== 'object') return { applied: false, message: '需要 id 与 patch' };
-    const exist = useDataStore.getState().pending.some((p) => p.id === pid);
+    const exist = useDataStore.getState().pending.find((p) => p.id === pid);
     if (!exist) return { applied: false, message: `待沟通岗位不存在：${pid}` };
+    if ((patch as Partial<PendingItem>).status === 'watchlisted' || (exist.status === 'watchlisted' && ['status', 'approvedAt', 'sentAt', 'replySentAt'].some((key) => key in patch))) {
+      return { applied: false, message: '关注暂存不能通过通用更新放行，请在应用内明确加入投递队列或移回待确认' };
+    }
     useDataStore.getState().updatePending(pid, patch as Partial<PendingItem>);
     return { applied: true, message: `待沟通岗位 ${pid} 已更新` };
   },
@@ -763,6 +767,7 @@ const handlers: Record<string, Handler> = {
       );
     }
     if (!item) return { applied: false, message: '没有可单步沟通的岗位（需 status∈approved/opened 且平台已启用）' };
+    if (item.status === 'watchlisted') return { applied: false, message: '该岗位在关注暂存区，请先在应用内明确加入投递队列' };
     if (!(item.deliveryGreeting || '').trim()) return { applied: false, message: '该岗位招呼语为空，拒绝发送' };
     auto.chatOne(item);
     return {
@@ -844,12 +849,15 @@ const handlers: Record<string, Handler> = {
     if (!targets.length) return { applied: false, message: '需要 id 或 ids' };
     const updated: string[] = [];
     const missing: string[] = [];
+    const held: string[] = [];
     for (const t of targets) {
-      if (!data.pending.some((p) => p.id === t)) { missing.push(t); continue; }
+      const item = useDataStore.getState().pending.find((p) => p.id === t);
+      if (!item) { missing.push(t); continue; }
+      if (item.status === 'watchlisted') { held.push(t); continue; }
       data.updatePending(t, { status: 'approved' as PendingStatus, approvedAt: Date.now() });
       updated.push(t);
     }
-    return { applied: updated.length > 0, message: `已批准 ${updated.length} 条${missing.length ? `；缺失 ${missing.join(', ')}` : ''}`, next: { updated, missing } };
+    return { applied: updated.length > 0, message: `已批准 ${updated.length} 条${held.length ? `；${held.length} 条关注暂存未放行` : ''}${missing.length ? `；缺失 ${missing.join(', ')}` : ''}`, next: { updated, missing, held } };
   },
 
   pendingReject: ({ id, ids }) => {
@@ -858,12 +866,15 @@ const handlers: Record<string, Handler> = {
     if (!targets.length) return { applied: false, message: '需要 id 或 ids' };
     const updated: string[] = [];
     const missing: string[] = [];
+    const held: string[] = [];
     for (const t of targets) {
-      if (!data.pending.some((p) => p.id === t)) { missing.push(t); continue; }
+      const item = useDataStore.getState().pending.find((p) => p.id === t);
+      if (!item) { missing.push(t); continue; }
+      if (item.status === 'watchlisted') { held.push(t); continue; }
       data.updatePending(t, { status: 'rejected' as PendingStatus });
       updated.push(t);
     }
-    return { applied: updated.length > 0, message: `已拒绝 ${updated.length} 条${missing.length ? `；缺失 ${missing.join(', ')}` : ''}`, next: { updated, missing } };
+    return { applied: updated.length > 0, message: `已拒绝 ${updated.length} 条${held.length ? `；${held.length} 条关注暂存未改动` : ''}${missing.length ? `；缺失 ${missing.join(', ')}` : ''}`, next: { updated, missing, held } };
   },
 
   pendingRerank: () => {
@@ -877,13 +888,11 @@ const handlers: Record<string, Handler> = {
   pendingPromote: ({ ids }) => {
     const cfg = useSettingsStore.getState().config;
     const data = useDataStore.getState();
-    let base = data.pending;
-    if (Array.isArray(ids) && ids.length) {
-      const set = new Set(ids.map(String));
-      base = base.filter((p) => set.has(p.id));
-    }
-    const r = promoteApprovedToQueue(base, cfg);
-    data.setPending(r.next);
+    const selected = Array.isArray(ids) && ids.length ? new Set(ids.map(String)) : null;
+    const candidates = selected ? data.pending.filter((p) => selected.has(p.id)) : data.pending;
+    const r = promoteApprovedToQueue(candidates, cfg);
+    const promoted = new Map(r.next.map((p) => [p.id, p]));
+    data.setPending(data.pending.map((p) => promoted.get(p.id) || p));
     return { applied: r.count > 0, message: `已将 ${r.count} 条 approved 提升为 approved_queue`, next: { count: r.count } };
   },
 
@@ -891,7 +900,9 @@ const handlers: Record<string, Handler> = {
     const data = useDataStore.getState();
     const tid = String(id ?? '');
     if (!tid) return { applied: false, message: '需要 id' };
-    if (!data.pending.some((p) => p.id === tid)) return { applied: false, message: `待沟通岗位不存在：${tid}` };
+    const item = data.pending.find((p) => p.id === tid);
+    if (!item) return { applied: false, message: `待沟通岗位不存在：${tid}` };
+    if (item.status === 'watchlisted') return { applied: false, message: '关注暂存记录请在应用内明确移除，普通队列删除不影响它' };
     data.setPending(data.pending.filter((p) => p.id !== tid));
     return { applied: true, message: `已移除岗位 ${tid}`, next: { removed: true } };
   },

@@ -449,6 +449,9 @@ async function aiReplyAndSend(args: {
  *  同一步就把 currentRun 置 null，导致此处读 `currentRun?.cancelRequested` 恒为 falsy、
  *  「发送前取消」守卫失效（审查 H-3）。 */
 async function chatJob(item: PendingItem, run: EngineRun): Promise<ChatJobOutcome> {
+  const current = useDataStore.getState().pending.find((p) => p.id === item.id);
+  if (!current || current.status === 'watchlisted') return 'continue';
+  item = current;
   const { updatePending } = useDataStore.getState();
   const { addLog, addChatLog } = useRuntimeLogsStore.getState();
   const cfg = useSettingsStore.getState().config;
@@ -1499,6 +1502,12 @@ export const useAutoChatStore = create<AutoChatState>((set) => ({
 
   chatOne: (item) => {
     if (currentRun || useAutoChatStore.getState().chatRunning) return;
+    const current = useDataStore.getState().pending.find((p) => p.id === item.id);
+    if (!current || current.status === 'watchlisted') {
+      useRuntimeLogsStore.getState().addChatLog({ level: 'warn', stage: 'system', msg: '关注暂存或已移除的岗位不能直接沟通，请先明确加入投递队列' });
+      return;
+    }
+    item = current;
     // 审查 #23：单条「沟通」（工作台单卡按钮 / 控制桥 auto.chatOne）原先**只做重入保护** ——
     // 冷却期内、活跃时段外、已达当日或平台上限时点它仍会真实发送，账号级保护被整条绕过。
     // 现复用批量路径的同一守卫（safety.checkDeliveryGuards，唯一权威），命中即记录原因并中止本次发送。
@@ -1517,6 +1526,8 @@ export const useAutoChatStore = create<AutoChatState>((set) => ({
       });
       return;
     }
+    const platform = String(item.job?.platform || 'boss');
+    if (!claimDelivery(item.id, platform)) return;
     const run: EngineRun = { token: ++nextRunToken, processedIds: new Set<string>(), cancelRequested: false, retryAfter: new Map() };
     currentRun = run;
     set({ chatRunning: true, chatIdle: false, activeChatId: item.id, progress: { index: 0, total: 1 } });
@@ -1540,6 +1551,7 @@ export const useAutoChatStore = create<AutoChatState>((set) => ({
         await pacerNow().waitForSlot();
         await chatJob(item, run);
       } finally {
+        releaseDelivery(item.id, platform);
         if (currentRun === run) {
           currentRun = null;
           set({ activeChatId: null, chatRunning: false, chatIdle: false, progress: { index: 0, total: 0 } });

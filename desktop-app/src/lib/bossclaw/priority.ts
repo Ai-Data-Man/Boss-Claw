@@ -78,6 +78,7 @@ function pendingStatusRank(status: string): number {
       approved: 0,
       approved_queue: 1,
       pending: 2,
+      watchlisted: 2.5,
       failed: 3,
       opened: 3.5,
       sent: 4,

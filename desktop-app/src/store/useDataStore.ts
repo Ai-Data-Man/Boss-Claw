@@ -18,6 +18,8 @@ import type {
 } from '@/lib/bossclaw/types';
 import { DEFAULT_STATS, DEFAULT_PROFILE, DEFAULT_PROFILE_DRAFT, DEFAULT_DIRECTION_PLAN, today } from '@/lib/bossclaw/defaults';
 import { cleanCompanyName } from '@/lib/bossclaw/jobDisplay';
+import { isDeliveryClaimed } from '@/lib/bossclaw/deliveryLock';
+import { watchlistBlockReason, protectWatchlistedPatch, preserveWatchlisted, type WatchlistResult } from '@/lib/bossclaw/watchlist';
 
 /** 达标岗位本地缓存上限：最多保留最近 N 天（按日期分组）的达标岗位数据，超出自动清理更早几天的数据，
  *  防止 localStorage 体积无限膨胀（写盘体积直接决定每次 persist 的主线程序列化开销）。
@@ -112,6 +114,9 @@ interface DataState {
   addPendingItem: (item: PendingItem) => void;
   updatePending: (id: string, patch: Partial<PendingItem>) => void;
   setPending: (items: PendingItem[]) => void;
+  watchlistPending: (id: string) => WatchlistResult;
+  releaseWatchlisted: (id: string, target: 'pending' | 'approved_queue') => WatchlistResult;
+  removeWatchlisted: (id: string) => WatchlistResult;
   /** 删除单条岗位记录（含已投递终态）：仅从队列移除，不改动其它岗位 */
   removePending: (id: string) => void;
   /** 批量删除岗位记录（如清理「已投递」堆积）：按 id 移除，未命中的 id 自动忽略 */
@@ -204,6 +209,7 @@ export const useDataStore = create<DataState>()(
 
       addPendingItem: (item) =>
         set((s) => {
+          if (item.status === 'watchlisted') return s;
           // 同岗位查重：同一岗位（归一化去 query/hash 后 URL **或** jobId 任一相同）已入队则不再叠卡。
           // 归一化 URL 在某些采集场景仍会漏（同一岗位 anchor href 与 dataJobId 构造 url 可能不同），
           // 故叠加 jobId（BOSS encryptJobId / 平台岗位 id 的稳定标识）判重；
@@ -223,19 +229,52 @@ export const useDataStore = create<DataState>()(
           return { pending: [item, ...s.pending] };
         }),
       updatePending: (id, patch) =>
-        set((s) => ({ pending: s.pending.map((p) => (p.id === id ? { ...p, ...patch } : p)) })),
-      setPending: (items) => set({ pending: items }),
+        set((s) => ({ pending: s.pending.map((p) => (p.id === id ? { ...p, ...protectWatchlistedPatch(p, patch) } : p)) })),
+      setPending: (items) => set((s) => ({ pending: preserveWatchlisted(s.pending, items) })),
+      watchlistPending: (id) => {
+        const item = get().pending.find((p) => p.id === id);
+        const reason = watchlistBlockReason(item, isDeliveryClaimed(id, item?.job?.platform));
+        if (reason) return { ok: false, message: reason };
+        if (item!.status === 'watchlisted') return { ok: true, message: '该岗位已在关注暂存区' };
+        set((s) => ({ pending: s.pending.map((p) => p.id === id ? { ...p, status: 'watchlisted' as const } : p) }));
+        get().recomputeStats();
+        return { ok: true, message: '已移入关注暂存，不会自动投递' };
+      },
+      releaseWatchlisted: (id, target) => {
+        const item = get().pending.find((p) => p.id === id);
+        if (!item || item.status !== 'watchlisted') return { ok: false, message: '该岗位不在关注暂存区' };
+        const reason = watchlistBlockReason(item, isDeliveryClaimed(id, item.job?.platform));
+        if (reason) return { ok: false, message: reason };
+        if (target !== 'pending' && target !== 'approved_queue') return { ok: false, message: '不支持的放行目标' };
+        if (target === 'approved_queue' && !String(item.deliveryGreeting || item.analysis?.greeting || '').trim()) {
+          return { ok: false, message: '招呼语为空，请先补充后再加入投递队列' };
+        }
+        set((s) => ({ pending: s.pending.map((p) => p.id === id ? {
+          ...p, status: target, approvedAt: target === 'approved_queue' ? Date.now() : undefined,
+          error: '', retryable: undefined,
+        } : p) }));
+        get().recomputeStats();
+        return { ok: true, message: target === 'pending' ? '已移回待确认，尚未开始投递' : '已加入投递队列，将按原有规则投递' };
+      },
+      removeWatchlisted: (id) => {
+        const item = get().pending.find((p) => p.id === id);
+        if (!item || item.status !== 'watchlisted') return { ok: false, message: '该岗位不在关注暂存区，未删除' };
+        if (isDeliveryClaimed(id, item.job?.platform)) return { ok: false, message: '该岗位正在处理中，未删除' };
+        set((s) => ({ pending: s.pending.filter((p) => p.id !== id) }));
+        get().recomputeStats();
+        return { ok: true, message: '已移除关注暂存记录' };
+      },
       removePending: (id) =>
         set((s) => {
           // 无变化时返回原 state，避免无意义地触发一次整包持久化
-          if (!s.pending.some((p) => p.id === id)) return s;
-          return { pending: s.pending.filter((p) => p.id !== id) };
+          if (!s.pending.some((p) => p.id === id && p.status !== 'watchlisted')) return s;
+          return { pending: s.pending.filter((p) => p.id !== id || p.status === 'watchlisted') };
         }),
       removePendingMany: (ids) =>
         set((s) => {
           const targets = new Set((Array.isArray(ids) ? ids : []).map(String));
           if (!targets.size) return s;
-          const next = s.pending.filter((p) => !targets.has(p.id));
+          const next = s.pending.filter((p) => p.status === 'watchlisted' || !targets.has(p.id));
           if (next.length === s.pending.length) return s;
           return { pending: next };
         }),

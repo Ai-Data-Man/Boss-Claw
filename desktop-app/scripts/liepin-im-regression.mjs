@@ -218,7 +218,7 @@ for (const response of [{ ok: false, stage: 'failed', needsReview: true, error: 
     awaitDeliveryGap: async () => {}, platformLabel: () => '猎聘',
     // 暂停可中断投递（2026-10-30）引入的两个模块级 ref：在途标记 + 中止信号，宿主侧由 Workbench 自身持有。
     deliveryInFlightRef: { current: false }, deliveryAbortRef: { current: false },
-    useDataStore: { getState: () => ({ pending: [{ id: 'test', deliveryGreeting: currentGreeting }] }) },
+    useDataStore: { getState: () => ({ pending: [{ id: 'test', status: 'approved_queue', deliveryGreeting: currentGreeting }] }) },
     webviewApi: { current: { platformApply: async (...args) => {calls.applyArgs=args;return response;}, closeTab: () => calls.closed++ } },
     useAppStore: { getState: () => ({ autoAssist: true }) },
     handleDelivered: () => calls.delivered++, updatePending: (_id, data) => calls.statuses.push(data.status),
@@ -234,4 +234,14 @@ for (const response of [{ ok: false, stage: 'failed', needsReview: true, error: 
   assert.equal(calls.delivered, response.ok ? 1 : 0);
   if (!response.ok) assert.deepEqual(calls.statuses, ['failed']);
 }
-console.log(`猎聘 IM 回归通过：${tests.length} 个真实 DOM 场景、${sharedTests.length} 个共享快照场景、2 个工作台结果处理场景。报告：${reportPath}`);
+{
+  let applied = 0;
+  const context = vm.createContext({
+    useDataStore: { getState: () => ({ pending: [{ id: 'held', status: 'watchlisted' }] }) },
+    webviewApi: { current: { platformApply: () => { applied++; } } },
+  });
+  vm.runInContext(compiled.code, context);
+  await context.deliverNonBoss({ id: 'held', job: { platform: 'liepin' } }, 'https://offline.invalid/held');
+  assert.equal(applied, 0, '旧快照选中的关注暂存岗位也不得投递');
+}
+console.log(`猎聘 IM 回归通过：${tests.length} 个真实 DOM 场景、${sharedTests.length} 个共享快照场景、2 个工作台结果处理场景、1 个暂存零发送场景。报告：${reportPath}`);

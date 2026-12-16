@@ -9,6 +9,26 @@
    必须由 main.tsx 在 index.css 之后按序 import，以保持「文件靠后覆盖」的既有语义；
    修改本层内容请在下方规则区进行，勿回填进 index.css 历史区。 */
 
+/* 关注暂存区独立排版，不占用窄工作台的批量操作工具栏。 */
+.watchlist-section { min-width: 0; margin-bottom: 16px; }
+.watchlist-panel { min-width: 0; border-color: color-mix(in srgb, #d48806 35%, var(--border)); }
+.watchlist-panel .ant-card-head-title { white-space: normal; min-width: 0; }
+.watchlist-heading { width: 100%; display: flex; align-items: center; gap: 8px; border: 0; background: none; color: inherit; font: inherit; text-align: left; padding: 0; cursor: pointer; }
+.watchlist-star { color: #d48806; }
+.watchlist-description { margin-bottom: 12px !important; font-size: 12px; }
+.watchlist-job { min-width: 0; padding: 12px 0; border-top: 1px solid var(--border); }
+.watchlist-job-title { display: flex; align-items: flex-start; gap: 6px; min-width: 0; }
+.watchlist-job-title strong { min-width: 0; overflow-wrap: anywhere; }
+.watchlist-job-meta { font-size: 12px; color: var(--fg-subtle); overflow-wrap: anywhere; margin: 6px 0; }
+.watchlist-job-detail { font-size: 12px; margin: 8px 0; }
+.watchlist-job-detail summary { cursor: pointer; }
+.watchlist-job-detail p { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 220px; overflow-y: auto; }
+.watchlist-actions, .watchlist-protected-actions { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.watchlist-actions { margin-top: 10px; }
+.watchlist-save-button { flex: 0 0 auto; }
+.watchlist-save-row { display: flex; justify-content: flex-end; }
+.watchlist-save-row:empty { display: none; }
+
 /* ---------- 1. 文本选择与基础排版 ---------- */
 ::selection {
   background: rgba(13, 148, 136, 0.22);

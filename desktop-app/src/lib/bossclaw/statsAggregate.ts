@@ -71,6 +71,7 @@ export function statsRangeMeta(key: StatsRangeKey): StatsRangeMeta {
 
 /** 岗位状态口径（覆盖全部 PendingStatus 成员；顺序即页面展示顺序） */
 export const STATS_STATUS_META: { key: PendingStatus; label: string; color: string; hint: string }[] = [
+  { key: 'watchlisted', label: '关注暂存', color: '#D48806', hint: '单独保留，明确加入投递队列前不投递' },
   { key: 'pending', label: '待确认', color: '#8C93A3', hint: 'AI 已分析、等待你确认是否投递' },
   { key: 'approved', label: '待投递', color: '#3B82F6', hint: '已确认、进入投递队列' },
   { key: 'approved_queue', label: '投递中', color: '#06B6D4', hint: '正在执行投递' },

@@ -56,6 +56,7 @@ function jdQualityOf(p: PendingItem): JdQuality {
 
 /** 排序：已投递优先（正在投的岗位最值得练），其次待投递/待确认，最后失败等；同档按时间倒序 */
 function statusRank(p: PendingItem): number {
+  if (p.status === 'watchlisted') return 1;
   if (p.status === 'sent') return 0;
   if (p.status === 'approved_queue' || p.status === 'approved' || p.status === 'pending') return 1;
   return 2;
