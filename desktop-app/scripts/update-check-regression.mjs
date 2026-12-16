@@ -143,6 +143,18 @@ try {
   check('缓存：内容与首次一致', r6.latest, r5.latest);
   ok('缓存：命中时带 checkedAt', typeof r6.checkedAt === 'number', String(r6.checkedAt));
 
+  // 3.6 升级源必须是本 fork（Ai-Data-Man/Boss-Claw）：fork 的功能与上游打包不同步，
+  // 检查上游 Releases 会让上游安装包覆盖本地定制。按实际请求的 URL 断言（行为而非源码锚点）。
+  ok('升级源指向本 fork 仓库', String(globalThis.__lastUrl).includes('Ai-Data-Man/Boss-Claw'), String(globalThis.__lastUrl));
+  ok('升级源不再是上游原仓库', !String(globalThis.__lastUrl).includes('YanQuan-dozzy'), String(globalThis.__lastUrl));
+
+  // 3.7 fork 无 Release（GitHub 404）：如实说明「尚未发布」，不得伪装成网络故障
+  globalThis.__fetchResult = { ok: false, status: 404 };
+  const r7 = await m.checkForUpdates(true);
+  ok('404：ok=false 不误报更新', r7.ok === false && r7.hasUpdate === undefined, JSON.stringify(r7));
+  ok('404：error 说明 fork 未发布版本', String(r7.error || '').includes('尚未发布'), String(r7.error));
+  ok('404：不再说「无法访问 GitHub」', !String(r7.error || '').includes('无法访问'), String(r7.error));
+
   // ===== 4. 每日自动检查（进入应用时触发） =====
   const AUTO_KEY = 'bossclaw-update-auto-check-day';
   const today = (() => {

@@ -12,7 +12,11 @@
 
 import { electronApi } from '@/lib/electronApi';
 
-const REPO = 'YanQuan-dozzy/Boss-Claw';
+// 升级源 = 本 fork（Ai-Data-Man/Boss-Claw）自己的 Releases。
+// 不检查上游原仓库（YanQuan-dozzy/Boss-Claw）：fork 的功能与上游打包不同步，
+// 用上游安装包「升级」会把本地定制（关注暂存 / 薪资区间筛选 / 引擎跟随等）整体覆盖掉。
+// 本 fork 未发布 Release 时按「无法检查」如实报告，不误报、更不回落上游。
+const REPO = 'Ai-Data-Man/Boss-Claw';
 const RELEASES_API = `https://api.github.com/repos/${REPO}/releases/latest`;
 const RELEASES_PAGE = `https://github.com/${REPO}/releases/latest`;
 const CACHE_KEY = 'bossclaw-update-check';
@@ -155,6 +159,10 @@ export async function checkForUpdates(force = false): Promise<UpdateCheckResult>
 
   const res = await electronApi.fetchUrl(RELEASES_API);
   if (!res.ok || !res.text) {
+    // 404 = 本 fork 仓库还没有任何 Release（自编译版本常态）：如实说明，不要伪装成网络故障
+    if (res.status === 404) {
+      return { ...base, error: `本 fork 仓库（${REPO}）尚未发布任何版本，无法检查更新（自编译版本请以本地构建为准）` };
+    }
     // GitHub 在国内常被墙：这不是缺陷，给出可读原因并带上「手动打开 Releases」的兜底路径
     const reason = res.error || `HTTP ${res.status || 0}`;
     return { ...base, error: `无法访问 GitHub（${reason}）` };
