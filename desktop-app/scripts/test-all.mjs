@@ -64,6 +64,9 @@ const SUITES = [
   'scheduled-chat-regression.mjs',
   'watchlist-regression.mjs',
   'watchlist-ui-smoke.mjs',
+  // 2026-12-15：最低薪资硬筛改区间覆盖语义（目标下限落在岗位区间内即达标，绝对下限另设）——
+  // 真实 Settings 页渲染 + 输入/单位切换/窄栏布局断言 + 截图
+  'salary-floor-ui-smoke.mjs',
   // issue #15：模型服务商预设与「切换服务商」必须逐字段一致（否则表现为「选不了其他模型」）
   'settings-provider-regression.mjs',
   // 2026-12-05：自签名网关修复 —— SSE 聚合 / 占位判定 / caPem 四层接线 / 本地自签 TLS 实测
