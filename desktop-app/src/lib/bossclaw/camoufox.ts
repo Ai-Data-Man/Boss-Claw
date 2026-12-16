@@ -103,6 +103,7 @@ export interface CamoufoxSearchResult {
 export interface CamoufoxSendResult {
   ok: boolean;
   sent?: boolean;
+  external?: boolean;
   code?: number;
   message?: string;
   method?: string;
