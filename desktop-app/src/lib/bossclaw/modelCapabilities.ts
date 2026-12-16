@@ -70,11 +70,11 @@ export function parseModelEntry(raw: unknown): ModelCapability | null {
   const id = typeof entry.id === 'string' ? entry.id.trim() : '';
   if (!id) return null;
 
-  // 能力字段可能平铺在条目顶层，也可能嵌在 capabilities 对象里（实测 2026-12 的
-  // 111.228.54.166 网关：reasoning/thinkingFormat/thinkingCanDisable/context_length 全在
-  // capabilities 里，顶层只有镜像的 context_length/max_completion_tokens）。漏读嵌套会让
-  // 网关明明声明 reasoning:true 却被解析成 false → 思考开关被禁用。
-  // 合并口径：**顶层优先，嵌套兜底**（顶层是既有网关形态，不改变其行为）。
+  // 能力字段可能平铺在条目顶层，也可能嵌在 capabilities 对象里（实测网关：reasoning /
+  // thinkingFormat / thinkingCanDisable / context_length 全在 capabilities 里，顶层只有镜像的
+  // context_length / max_completion_tokens）。漏读嵌套会让网关明明声明 reasoning:true 却被
+  // 解析成 false → 思考开关被禁用。合并口径：**顶层优先，嵌套兜底**（顶层是既有网关形态，
+  // 不改变其行为）。
   const caps = entry.capabilities && typeof entry.capabilities === 'object' && !Array.isArray(entry.capabilities)
     ? entry.capabilities as Record<string, unknown>
     : {};
@@ -128,11 +128,11 @@ export function parseModelEntry(raw: unknown): ModelCapability | null {
   const params = Array.isArray(capField('supported_parameters'))
     ? (capField('supported_parameters') as unknown[]).map((x) => String(x))
     : [];
-  // tool_call（既有写法） / capabilities.tools（实测 111.228.54.166 网关写法） / supported_parameters 含 tools
+  // tool_call（既有写法） / capabilities.tools（实测网关写法） / supported_parameters 含 tools
   const toolCall = capField('tool_call') === true || capField('tools') === true || params.includes('tools') || params.includes('tool_choice');
 
   // 网关声明的能力补充字段（只在嵌套 capabilities 形态里见过）：思考参数写法与可否关闭。
-  // thinkingFormat 指导请求侧用哪种开关写法（"deepseek" → {"thinking":{"type":…}}）；
+  // thinkingFormat 指导请求侧用哪种开关写法（"deepseek" → DeepSeek 开关写法）；
   // thinkingCanDisable=false 表示服务侧固定开启（映射 always-on）。缺失时不做猜测。
   const thinkingFormat = typeof caps.thinkingFormat === 'string' ? caps.thinkingFormat : '';
   const thinkingCanDisable = caps.thinkingCanDisable === undefined ? true : caps.thinkingCanDisable !== false;

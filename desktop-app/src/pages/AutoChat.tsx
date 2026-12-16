@@ -48,7 +48,7 @@ import { cleanTitle, cleanSalary, formatMetaLine } from '@/lib/bossclaw/jobDispl
 import { getErrorMessage } from '@/lib/bossclaw/helpers';
 import { PLATFORM_META, PLATFORM_IDS, platformLabel, platformEnabled, sortedEnabledPlatforms, type JobPlatform } from '@/lib/bossclaw/platforms';
 import type { PendingItem, ImageResume } from '@/lib/bossclaw/types';
-// P2-4 长列表窗口化：已沟通岗位可累积上千条，首屏只渲染前 N 张、滚到底自动增量
+// 长列表窗口化：已沟通岗位可累积上千条，首屏只渲染前 N 张、滚到底自动增量
 import { useListWindow } from '@/lib/hooks';
 import { sliceWindow, windowLabel } from '@/lib/listWindow';
 import { EmptyState } from '@/components/feedback';
@@ -213,7 +213,7 @@ export default function AutoChat() {
       .filter((p) => showSent || p.status !== 'sent');
   }, [pending, config, showSent]);
 
-  // P2-4 窗口化：已沟通（sent）长期累积可到上千条，全量挂载会让本卡滚动明显掉帧。
+  // 窗口化：已沟通（sent）长期累积可到上千条，全量挂载会让本卡滚动明显掉帧。
   // 口径与工作台一致（lib/listWindow.ts）；哨兵在卡内滚动容器里，滚到底才触发。
   const queueWindow = useListWindow(queueItems.length, showSent ? 'sent-on' : 'sent-off');
   const visibleQueueItems = useMemo(
@@ -243,13 +243,10 @@ export default function AutoChat() {
   );
   const sentCount = useMemo(() => pending.filter((p) => p.status === 'sent').length, [pending]);
   const failedCount = useMemo(() => pending.filter((p) => p.status === 'failed').length, [pending]);
-
-  // ===== 队列岗位删除（2026-12-08 扩展：全状态可删，仅「在途」拒删）=====
-  // 此前只有「已沟通 / 失败」两态渲染删除按钮，待沟通/已打开/待确认岗位没有删除出口；
-  // 且确认交互用 Popconfirm——系统「减少动画」下 rc-trigger 弹层停在屏幕外，点了毫无反馈
-  // （同任务删除 / 投递方向删除 / Tasks 与 Workbench 岗位删除的前四例根因，本页是第 5 例）。
-  // 现改为：非在途岗位全部可删，确认走居中 Modal.confirm。删除仅移除本地记录，
-  // 不影响已发出的消息与平台上的实际投递。
+  // ===== 队列岗位删除（全状态可删，仅「在途」拒删）=====
+  // 此前只有「已沟通 / 失败」两态有删除按钮，待沟通/已打开/待确认没有出口。
+  // 确认改用居中 Modal.confirm（Popconfirm 在系统「减少动画」下弹层停在屏幕外，点了毫无反馈）。
+  // 删除仅移除本地记录，不影响已发出的消息与平台上的实际投递。
   const onDeleteQueueItem = useCallback((p: PendingItem) => {
     // 在途守卫 1：自动沟通引擎正在处理该岗位——删除后引擎收口会写一条已不存在的记录（状态与动作脱节）
     if (p.id === activeChatId) {
@@ -336,7 +333,7 @@ export default function AutoChat() {
       return;
     }
     // 批量只消费「已批准」岗位；待确认岗位在此页没有批准入口（工作台才有）——
-    // 二者都空才是真没岗位；只有待确认时给一条显式路径：确认框内批准并开始（2026-12-09 S13）。
+    // 二者都空才是真没岗位；只有待确认时给一条显式路径：确认框内批准并开始。
     const waitingApprove = pending.filter((p) => p.status === 'pending' && platformEnabled(config, String(p.job?.platform || 'boss') as JobPlatform));
     if (!batchQueue.length && !waitingApprove.length) {
       message.info('没有待沟通的岗位（请先在工作台采集岗位并确认）');
@@ -356,7 +353,7 @@ export default function AutoChat() {
       }
       Modal.confirm({
         title: `待沟通队列为空：${waitingApprove.length} 个岗位还在「待确认」`,
-        content: `批量沟通只处理已批准的岗位。点击下方按钮将批准全部待确认岗位（缺招呼语的会留在待确认）并立即开始批量沟通。`,
+        content: '批量沟通只处理已批准的岗位。点击下方按钮将批准全部待确认岗位（缺招呼语的会留在待确认）并立即开始批量沟通。',
         okText: '批准全部并开始',
         cancelText: '取消',
         onOk: () => {
@@ -831,6 +828,26 @@ export default function AutoChat() {
                 <div className="setting-row__desc">自动跳过猎头招聘岗位</div>
               </div>
               <div className="setting-row__control"><Switch checked={config.excludeHeadhunters} onChange={(v) => setConfig({ excludeHeadhunters: v })} /></div>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-row__main">
+                <div className="setting-row__label" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <MessageOutlined style={{ color: 'var(--brand)' }} />
+                  HR 回复自动跟聊
+                </div>
+                <div className="setting-row__desc">关闭后只自动发初次招呼语；HR 已有回复的会话转人工处理（跟聊监听同时停止，不会补发招呼语）</div>
+              </div>
+              <div className="setting-row__control">
+                <Switch
+                  checked={config.hrAutoReply !== false}
+                  onChange={(v) => {
+                    setConfig({ hrAutoReply: v });
+                    // 关掉总开关即停在跑监听：不留一个空转的常驻会话页
+                    if (!v) setWatch(false);
+                  }}
+                />
+              </div>
             </div>
 
             <div className="setting-row">

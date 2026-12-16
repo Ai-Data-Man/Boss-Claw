@@ -28,7 +28,7 @@ import {
 import type { WorkSchedule } from './workSchedule';
 
 // ===== 薪资区间解析（统一折算到「千元/月」，唯一实现；priority.salaryPriority 与本文件共用）=====
-// 单位必须与数字「成对」解析（审查 P3-02/P3-04：曾把「8千-1.2万」错算成 12~80 K/月，真实 8~12K）。
+// 单位必须与数字「成对」解析（曾把「8千-1.2万」错算成 12~80 K/月，真实 8~12K）。
 // 日薪/时薪折算的月工作日基数由调用方按工作制度传入（双休 22 / 大小周 24 / 单休 26，见 workSchedule.ts）。
 export interface SalaryRange {
   low: number; // 千元/月
@@ -46,7 +46,7 @@ const ANNUAL_RE = /年薪|年包|每年|万\s*[-\/]\s*年|[-\/]\s*年/;
 /**
  * 薪资文本归一化（**唯一权威**，parseSalaryRange 入口必过）。
  *
- * 为什么必须有这一步（2026-10-01 猎聘「薪资解析错误」根因）：
+ * 为什么必须有这一步（猎聘「薪资解析错误」根因）：
  * 采集链路（webview.cjs 的 `pickFromCard` / 节点文本，以及部分平台的链接文本兜底）
  * 会把**链接尾部的 query / hash 残留**带进 salary 字段，实测形如：
  *   `200-300元?salary=1`、`15-22k?salary=1`
@@ -226,7 +226,7 @@ function degreeLevel(text: string): number {
 }
 
 // ===== 经验：本地不再计算 =====
-// 口径（2026-09-14 定）：经验维度**完全交给 AI 五维评估**（job-analysis 的 dimensionScores.experience，
+// 口径：经验维度**完全交给 AI 五维评估**（job-analysis 的 dimensionScores.experience，
 // 提示词已规定「年限不足 → 降到谨慎档（60），绝不判不推荐」）。本地解析 JD 要求年限 / 画像经历区间
 // 属于对同一事实的重复判断，且口径与 AI 不一致（本地会按比例压分甚至误判），因此整块删除：
 //   - 删 parseExperienceYears / parseMonthSpan / mergeMonthSpans / profileExperienceYears / jdRequiredExperienceYears；
@@ -303,6 +303,43 @@ function jdRequiredDegreeLevel(job: JobMeta): number | null {
   return required > 0 ? required : null;
 }
 
+/**
+ * 学历要求提醒（**不参与硬拦截**）：JD 明确要求高于画像学历时返回，供岗位卡展示。
+ *
+ * 为什么不再硬拦截：简历里的学历表述常被机构名/正文干扰（口径见 buildLocalProfile），
+ * 硬拦截一旦判错就会让合适岗位永久进不了队列，且用户只看到「被拦下」看不到差距。
+ * 改为工作台岗位卡上的「学历提醒」标签：岗位照常评分与投递，是否投递由用户决定。
+ */
+export interface DegreeReminder {
+  /** JD 明确要求的学历等级（1 大专 / 2 本科 / 3 硕士 / 4 博士） */
+  required: number;
+  /** 画像学历等级（0 = 未填 / 无法判定） */
+  profileLevel: number;
+  /** 卡片上的短标签 */
+  label: string;
+  /** 悬停说明（写明差距与「不拦截」口径） */
+  detail: string;
+}
+
+export function degreeRequirementReminder(job: JobMeta, profile: Profile | null): DegreeReminder | null {
+  const required = jdRequiredDegreeLevel(job);
+  if (required == null) return null;
+  // 画像学历口径与硬约束判定一致：优先「求职条件里显式填写的学历」，否则看教育经历行
+  const profileText =
+    String(profile?.hardConstraints?.degree || '').trim() ||
+    normalizeStringList(profile?.facts?.education, 8).join(' ');
+  const profileLevel = degreeLevel(profileText);
+  if (profileLevel >= required) return null;
+  return {
+    required,
+    profileLevel,
+    label: `学历提醒：要求${levelName(required)}`,
+    detail: `岗位 JD 明确要求${levelName(required)}及以上，画像学历为${
+      profileLevel ? levelName(profileLevel) : '未填写（可在简历中心补全）'
+    }。学历不再参与硬拦截：岗位照常评分与投递，是否投递由你决定。`,
+  };
+}
+
 // ===== 岗位求职类型判定（实习/全职）=====
 type JobEmploymentType = 'intern' | 'fulltime' | 'unknown';
 function jobEmploymentType(job: JobMeta): JobEmploymentType {
@@ -353,7 +390,7 @@ export interface LocalMatchResult {
   gaps: string[];
 }
 
-// ===== 维度权重单一来源（P3-05；P1-08 已加语义注释）=====
+// ===== 维度权重单一来源（已加语义注释）=====
 // 「本地可计算维度」与「AI 五维」是两组刻意不同的集合（共同维度权重数值一致）：
 //  - LOCAL_DIM_WEIGHTS：含 location、不含 experience（经验本地恒 null，Σ=0.94）；
 //  - AI_DIM_WEIGHTS：含 experience、不含 location（location 恒取本地值，Σ=0.90）。
@@ -437,7 +474,7 @@ export function cleanGapList(gaps: unknown[], profile: Profile | null, resumeTex
 }
 
 // ===== 本地匹配上下文（一次解析、多处复用，避免子步骤重复计算）=====
-// P3-08 拆分依据：原 computeLocalMatch 约 320 行、9 个内联硬约束 + 5 个维度混在一个函数里，
+// 拆分依据：原 computeLocalMatch 约 320 行、9 个内联硬约束 + 5 个维度混在一个函数里，
 // 无法对单个约束写粒度化单测，新增约束也容易插错位置。拆分后：
 //   - 共享事实解析一次进 ctx，硬约束与维度子函数各自消费、互不重复计算；
 //   - collectHardBlocks 独立导出，可对单个约束扩展断言（scripts/score-regression.mjs）；
@@ -560,7 +597,7 @@ function buildLocalMatchContext(
   };
 }
 
-// ===== 硬约束收集（P3-08：每个约束一条规则，顺序即展示顺序）=====
+// ===== 硬约束收集（每个约束一条规则，顺序即展示顺序）=====
 // 注意：matching.ts 用 `local.hardBlocks.slice(0, 2).join('；')` 生成拦截文案，
 // 新增约束必须追加在数组末尾、不要插到中间——顺序改变会连带改变展示文案。
 function collectHardBlocksFromCtx(ctx: LocalMatchContext): string[] {
@@ -611,22 +648,14 @@ function collectHardBlocksFromCtx(ctx: LocalMatchContext): string[] {
       }
       return null;
     },
-    // 6. 学历不足（JD 明确要求更高学历）
-    //    画像学历口径：只认「画像硬约束里显式填写的学历」与「教育经历行的学历词」。
-    //    旧实现把整个 facts JSON 交给 extractDegree 并取最高学历，两条错都由此而来：
-    //      ① 漏拦——项目/经历行出现「协助博士生调研」→ 画像被判为博士 → 岗位要求硕士也不拦；
-    //      ② 误拦——技能/项目行出现「本科及以上优先」→ 大专求职者被判为本科。
-    //    学历是用户硬设置，判错任一方向都会让设置失效，故收窄到真正承载学历的字段。
-    () => {
-      if (ctx.requiredDegree == null || ctx.profileDegreeLevel <= 0 || ctx.requiredDegree <= ctx.profileDegreeLevel) return null;
-      return `岗位要求学历不低于「${levelName(ctx.requiredDegree)}」，画像学历为「${profile?.hardConstraints?.degree || levelName(ctx.profileDegreeLevel)}」`;
-    },
-    // 7. 外部网申（对齐 job-priority 的 -6000 口径，提升为硬拦截）
+    // 6. 外部网申（对齐 job-priority 的 -6000 口径，提升为硬拦截）
+    //    学历不足**不再硬拦截**：简历学历表述存在不确定性，硬拦截判错会让合适岗位永久进不了队列。
+    //    改为岗位卡「学历提醒」标签（degreeRequirementReminder），岗位照常评分与投递，由用户决定。
     () =>
       /外部网申|立即网申|去网申/.test(`${job.applicationMode || ''} ${job.cardText || ''}`)
         ? '岗位为外部网申，需跳转第三方系统，不纳入投递队列'
         : null,
-    // 8. 面试方式冲突（设置 → 仅线上/仅线下）
+    // 7. 面试方式冲突（设置 → 仅线上/仅线下）
     //    以本地关键字实时判定为准（单一来源），未在说明中明确披露的岗位一律判为「合格」，不据以拦截。
     () => {
       const imFilter = config?.interviewModeFilter || 'any';
@@ -637,7 +666,7 @@ function collectHardBlocksFromCtx(ctx: LocalMatchContext): string[] {
       const wanted = imFilter === 'online' ? '线上' : '线下';
       return `岗位要求${required}面试，与设定的「仅${wanted}」冲突`;
     },
-    // 9. 最低薪资（设置 → 元/天 或 元/月；0 表示不限）—— 区间覆盖语义（2026-12-15 需求）
+    // 8. 最低薪资（设置 → 元/天 或 元/月；0 表示不限）—— 区间覆盖语义（2026-12-15 需求）
     //    判定统一在 K元/月 单一单位上做：日模式阈值按标准双休基准折算回 K/月（floor 到 0.1K，
     //    换算值不得高于真实等价，恰好达标的岗位不能被取整卡死），岗位侧 ctx.jdRange 本身即 K/月
     //    （日薪/时薪岗已按自身工作制度折算）——阈值口径与单个岗位的工作制度无关。
@@ -654,7 +683,7 @@ function collectHardBlocksFromCtx(ctx: LocalMatchContext): string[] {
       const absFloor = monthly ? absRaw : floor1((absRaw * STANDARD_MONTHLY_WORK_DAYS) / 1000);
       return salaryFloorBlockReason(ctx.jdRange.low, ctx.jdRange.high, wanted, absFloor, 'K元/月');
     },
-    // 10. JD 截止日期已过（设置 → 排除已过截止日期岗位）
+    // 9. JD 截止日期已过（设置 → 排除已过截止日期岗位）
     //     触发源是猎聘 JD 正文末尾的「截止日期：YYYY年MM月DD日」字段（口径见 jobExpiry.ts 唯一权威）。
     //     只在 JD **显式写了**截止日期时才判定；未写 / 日期不可解析（如「长期有效」「招满即止」）→ 放行，
     //     避免把绝大多数不写截止日期的岗位误拦。截止日当天仍算有效。
@@ -840,7 +869,7 @@ function computeEducationScore(ctx: LocalMatchContext): number | null {
 // ===== 加权综合分 + 置信度（null 维度剔除后重归一化）=====
 // 权重说明：技能/方向是匹配核心；薪资在不对称评分后区分度提升，权重上调；
 // 地点命中恒为 100（区分度低）降权；**经验已交给 AI，不参与本地加权**。
-// 语义注意（P1-08/P3-05）：本表是「本地可计算维度」（含 location、无 experience，Σ=0.94）；
+// 语义注意：本表是「本地可计算维度」（含 location、无 experience，Σ=0.94）；
 // matching.ts::mergeAiDimensions 引用上方导出的 AI_DIM_WEIGHTS（Σ=0.90，含 experience、无 location），
 // 两侧共同维度权重数值刻意一致 —— 差异是设计意图，勿"补齐"成同名同集合。
 interface LocalScores {

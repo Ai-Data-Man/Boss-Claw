@@ -1,5 +1,5 @@
 // BOSS 直聘搜索页 URL 构建器
-// 对齐 https://www.zhipin.com/web/geek/jobs 的筛选参数口径（2026-08 联网核对）：
+// 对齐 https://www.zhipin.com/web/geek/jobs 的筛选参数口径（联网核对）：
 //   city      -> 城市代码（全国=100010000，杭州=101210100 …）
 //   query     -> 搜索关键词（岗位名/技能）
 //   jobType   -> 职位类型（1901 全职 / 1902 实习 / 1903 兼职）
@@ -113,11 +113,11 @@ function isNoFilter(value: string | undefined | null): boolean {
   return !v || v === '不限' || v === '全部' || v === '不限制';
 }
 
-// ===== 运行时城市编码解析（合并硬编码表 + BOSS 官方热门城市表）=====
-// 硬编码 CITY_CODES 覆盖主要城市 + 已实测的小城市；用户设置其余小城市时仍会解析失败、
-// 导致搜索 URL 丢失 city 参数、被 BOSS 回退到当前定位城市（采集启动时会有可见警告提示）。
-// 这里在运行时拉取 BOSS 官方 citysites.json 补热门城市编码——注意该接口**登录态与匿名
-// 都只返回 26 个热门城市**（2026-12-06 实测），并非全量表；全量表无公开程序化来源。
+// ===== 运行时城市编码解析（合并硬编码表 + BOSS 官方城市表）=====
+// 硬编码 CITY_CODES 仅覆盖主要城市，用户设置的小城市会解析失败、导致搜索 URL 丢失 city 参数、
+// 被 BOSS 回退到当前定位城市。这里在运行时拉取 BOSS 官方 citysites.json 补充**热门城市**编码
+// ——注意该接口不是全量表（登录态与匿名实测均只返回 26 个热门城市），别对「全量」抱错预期；
+// 解析失败时以可见告警兜底（采集启动处 message.warning）。
 const CITY_CACHE_KEY = 'bossclaw-city-codes';
 let extraCityCodes: Record<string, string> = {};
 let cityCodesPromise: Promise<void> | null = null;
@@ -137,8 +137,10 @@ function walkCityTree(node: any, out: Record<string, string>): void {
   }
   const rawCode = node.code ?? node.cityCode ?? node.citycode;
   const name = node.name ?? node.cityName ?? node.cityname;
-  const code = rawCode === undefined || rawCode === null ? '' : String(rawCode);
-  if (code && typeof name === 'string' && /^\d{9}$/.test(code)) {
+  // 接口返回的 code 是**数字**（实测 citysites.json），只收字符串会把整张热门城市表丢掉
+  // ——先 String 化再校验 9 位。
+  const code = rawCode === null || rawCode === undefined ? '' : String(rawCode);
+  if (/^\d{9}$/.test(code) && typeof name === 'string') {
     const cityName = String(name).replace(/市$/, '');
     out[cityName] = code;
     out[String(name)] = code;

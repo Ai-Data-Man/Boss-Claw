@@ -91,7 +91,7 @@ def load_cookies(platform: str = 'boss') -> list:
         return []
     pw_cookies = []
     for c in auth.get('cookies', []):
-        # H-9：字段缺失不再抛 KeyError 穿透整链路（search_jobs/deliver/do_login → HTTP 500）；
+        # 字段缺失不再抛 KeyError 穿透整链路（search_jobs/deliver/do_login → HTTP 500）；
         # 缺关键字段的条目直接跳过（降级为空/部分 Cookie 继续，而非整条链路硬失败）。
         if not isinstance(c, dict):
             continue
