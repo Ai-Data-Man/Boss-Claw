@@ -294,6 +294,12 @@ const handlers: Record<string, Handler> = {
         skipped.push(`${k}（不是已有配置字段）`);
         continue;
       }
+      // 类型守卫：新值类型须与现有字段一致，数字还须有限——否则 "abc"/NaN 会把数值型
+      // 安全阈值（如最低薪资）静默折成 0，过滤器 fail-open。
+      if (typeof v !== typeof cfg[k] || (typeof v === 'number' && !Number.isFinite(v))) {
+        skipped.push(`${k}（类型与现有配置不符）`);
+        continue;
+      }
       previous[k] = cfg[k];
       applied[k] = v;
     }

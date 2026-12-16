@@ -470,6 +470,65 @@ try {
   check('无码 / 0 → 平台级（不牵连其它平台）', [collectFaultScope(null), collectFaultScope(undefined), collectFaultScope(0)], (v) => v.every((x) => x === 'platform'));
   check('未知码 fail-safe → queue（宁停不错）', collectFaultScope(987654), 'queue');
 
+  // ===== 十三、最低薪资硬筛：区间覆盖语义（2026-12-15 需求，QA 修复后口径）=====
+  // 用户案例：目标 10-20K、岗位 8-12K。旧逻辑按岗位下限一刀切（8 < 10 即拦，8-12K 被误杀）。
+  // 新语义（统一 K元/月 比较，两条独立底线）：
+  //   放行 =（未设最低薪资 或 岗位上限 ≥ 目标下限）且（未设绝对下限 或 岗位下限 ≥ 绝对下限）。
+  // 日模式阈值按标准双休基准折算回 K/月（floor 到 0.1K，换算不得高于真实等价），
+  // 与单个岗位的工作制度无关——单休/大小周月薪岗不再因折算口径被误拦（QA#2）。
+  const sfr = mod.salaryFloorBlockReason;
+  const HB = (job, cfg) => mod.collectHardBlocks(job, baseProfile(), cfg);
+  const salaryBlocks = (blocks) => blocks.filter((b) => b.includes('岗位薪资'));
+  const hasSalaryBlock = (blocks) => salaryBlocks(blocks).length > 0;
+
+  // A. 纯函数表测（单位无关，两条独立底线）
+  check('整段达标 low≥wanted → 放行', sfr(12, 20, 10, 0, 'K元/月'), null);
+  check('覆盖且未设绝对下限（0）→ 放行（用户案例的核心变化）', sfr(8, 12, 10, 0, 'K元/月'), null);
+  check('覆盖且下限=绝对下限 → 放行', sfr(8, 12, 10, 8, 'K元/月'), null);
+  check('覆盖但下限<绝对下限 → 拦截且文案点名绝对下限与区间', sfr(5, 15, 10, 8, 'K元/月'), (v) => v !== null && v.includes('绝对下限') && v.includes('5-15'));
+  check('上限够不到 → 拦截且文案点名「上限」', sfr(6, 9, 10, 0, 'K元/月'), (v) => v !== null && v.includes('上限'));
+  check('单点薪资 10K vs 目标 10K → 放行', sfr(10, 10, 10, 0, 'K元/月'), null);
+  check('单点薪资 9K vs 目标 10K → 拦截且文案不出现「9-9」区间', sfr(9, 9, 10, 0, 'K元/月'), (v) => v !== null && v.includes('约 9 ') && !v.includes('9-9'));
+  check('绝对下限对整段达标岗同样生效（12-30K，abs 15 → 拦截；abs 8 → 放行）', [sfr(12, 30, 10, 15, 'K元/月'), sfr(12, 30, 10, 8, 'K元/月')], (v) => v[0] !== null && v[1] === null);
+  check('只设绝对下限（wanted=0）：下限低于底线 → 拦截', sfr(3, 5, 0, 8, 'K元/月'), (v) => v !== null && v.includes('绝对下限'));
+  check('只设绝对下限（wanted=0）：下限达标 → 放行', sfr(8, 12, 0, 8, 'K元/月'), null);
+
+  // B. 月模式集成（collectHardBlocks 走完整链路：ctx.jdRange 真实解析）
+  const monthCfg = { minSalaryMode: 'month', minSalaryPerMonth: 10 };
+  check('月模式·8-12K 覆盖目标 10K → 无薪资拦截（用户原始案例）', hasSalaryBlock(HB(baseJob({ salary: '8-12K' }), monthCfg)), false);
+  check('月模式·6-9K 上限够不到 10K → 拦截', hasSalaryBlock(HB(baseJob({ salary: '6-9K' }), monthCfg)), true);
+  check('月模式·12-20K 整段达标 → 放行', hasSalaryBlock(HB(baseJob({ salary: '12-20K' }), monthCfg)), false);
+  check('月模式·22-30K 高于目标 → 放行（高于目标不受影响）', hasSalaryBlock(HB(baseJob({ salary: '22-30K' }), monthCfg)), false);
+  check('月模式·面议 → 无薪资拦截（口径不变）', hasSalaryBlock(HB(baseJob({ salary: '薪资面议' }), monthCfg)), false);
+  check('月模式·未设阈值（0）→ 放行', hasSalaryBlock(HB(baseJob({ salary: '6-9K' }), { minSalaryMode: 'month', minSalaryPerMonth: 0 })), false);
+
+  // C. 绝对下限（月模式）：独立底线，无「abs>wanted」矛盾
+  const monthAbsCfg = { minSalaryMode: 'month', minSalaryPerMonth: 10, minSalaryAbsPerMonth: 8 };
+  check('绝对下限 8·8-12K（下限恰等于绝对下限）→ 放行', hasSalaryBlock(HB(baseJob({ salary: '8-12K' }), monthAbsCfg)), false);
+  check('绝对下限 8·3-25K 宽区间低底薪 → 拦截且文案点名绝对下限', HB(baseJob({ salary: '3-25K' }), monthAbsCfg).some((b) => b.includes('绝对下限')), true);
+  check('绝对下限 8·12-20K 下限达标 → 放行', hasSalaryBlock(HB(baseJob({ salary: '12-20K' }), monthAbsCfg)), false);
+  const monthAbs12 = { minSalaryMode: 'month', minSalaryPerMonth: 10, minSalaryAbsPerMonth: 12 };
+  check('abs>wanted 一致性：10-11K 与 8-12K 同被拦（不再「更差的放行」）', [HB(baseJob({ salary: '10-11K' }), monthAbs12), HB(baseJob({ salary: '8-12K' }), monthAbs12)], (v) => v.every((blocks) => blocks.some((b) => b.includes('绝对下限'))));
+  check('abs>wanted 一致性：12-20K（下限≥12）放行', hasSalaryBlock(HB(baseJob({ salary: '12-20K' }), monthAbs12)), false);
+  const monthAbsOnly = { minSalaryMode: 'month', minSalaryPerMonth: 0, minSalaryAbsPerMonth: 8 };
+  check('只设绝对下限（未设最低月薪）·3-5K → 拦截（不再静默失效）', hasSalaryBlock(HB(baseJob({ salary: '3-5K' }), monthAbsOnly)), true);
+  check('只设绝对下限·8-12K → 放行', hasSalaryBlock(HB(baseJob({ salary: '8-12K' }), monthAbsOnly)), false);
+  check('只设绝对下限·面议 → 放行', hasSalaryBlock(HB(baseJob({ salary: '薪资面议' }), monthAbsOnly)), false);
+
+  // D. 日模式：阈值统一折算 K元/月（floor1），口径与岗位工作制度无关
+  const dayCfg = { minSalaryMode: 'day', minSalaryPerDay: 500 };
+  check('日模式·目标 500（→11K/月）·8-12K 覆盖 → 放行', hasSalaryBlock(HB(baseJob({ salary: '8-12K' }), dayCfg)), false);
+  check('日模式·目标 500（→11K/月）·6-9K 上限够不到 → 拦截', hasSalaryBlock(HB(baseJob({ salary: '6-9K' }), dayCfg)), true);
+  check('日模式·不传 mode（默认 day）→ 同样按日薪判定', hasSalaryBlock(HB(baseJob({ salary: '6-9K' }), { minSalaryPerDay: 500 })), true);
+  const dayAbsCfg = { minSalaryMode: 'day', minSalaryPerDay: 500, minSalaryAbsPerDay: 400 };
+  check('日模式·绝对下限 400（→8.8K/月）·6-14K 下限 6<8.8 → 拦截', hasSalaryBlock(HB(baseJob({ salary: '6-14K' }), dayAbsCfg)), true);
+  check('日模式·绝对下限 400（→8.8K/月）·10-14K 下限 10≥8.8 → 放行', hasSalaryBlock(HB(baseJob({ salary: '10-14K' }), dayAbsCfg)), false);
+  // E. QA#1/#2 回归锚点：UI 换算值喂给规则，恰好达标不被取整卡死；单休月薪岗不再因折算口径被拦
+  check('日模式·UI 换算 10K→454 + abs 8K→363（floor）·8-12K → 放行（用户验收原例经日模式）', hasSalaryBlock(HB(baseJob({ salary: '8-12K' }), { minSalaryMode: 'day', minSalaryPerDay: 454, minSalaryAbsPerDay: 363 })), false);
+  check('日模式·旧 round 值 455/364（折算后同为 10.0/8.0K）·8-12K → 也放行（判定对取整方向不敏感）', hasSalaryBlock(HB(baseJob({ salary: '8-12K' }), { minSalaryMode: 'day', minSalaryPerDay: 455, minSalaryAbsPerDay: 364 })), false);
+  check('日模式·单休月薪岗 10-11K（旧实现按 26 天折成 384.6 元/天 被误拦）→ 放行', hasSalaryBlock(HB(baseJob({ salary: '10-11K', description: '负责后端服务开发，单休' }), { minSalaryMode: 'day', minSalaryPerDay: 455 })), false);
+  check('日模式·双休月薪岗 8-10K 恰好够到目标（旧实现 454.5<455 被误拦）→ 放行', hasSalaryBlock(HB(baseJob({ salary: '8-10K' }), { minSalaryMode: 'day', minSalaryPerDay: 455 })), false);
+
   // ===== 汇总 =====
   if (failures.length) {
     console.error(`\n[评分回归] 失败 ${failures.length} 项 / 通过 ${pass} 项\n`);

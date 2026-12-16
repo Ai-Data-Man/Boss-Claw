@@ -100,6 +100,7 @@ import {
 } from '@/lib/localBackup';
 import { HR_ACTIVITY_FILTER_OPTIONS } from '@/lib/bossclaw/hrActivity';
 import { INTERVIEW_MODE_FILTER_OPTIONS } from '@/lib/bossclaw/interviewMode';
+import { monthlyWorkDaysOf, DEFAULT_WEEKLY_DAYS } from '@/lib/bossclaw/workSchedule';
 // P2-2 岗位性质过滤的选项文案（口径在 jobNatureFilter.ts，设置页只渲染）
 import { REST_FILTER_OPTIONS } from '@/lib/bossclaw/jobNatureFilter';
 import { CHINA_PROVINCES } from '@/lib/bossclaw/locationFilter';
@@ -217,27 +218,28 @@ export default function Settings({ isVisible = true }: { isVisible?: boolean }) 
   // 排除已过截止日期岗位：未配置时（旧持久化数据）回落到「开启」——触发源是猎聘 JD 里显式的
   // 截止日期字段，属「过期即无意义」的确定性过滤（口径见 lib/bossclaw/jobExpiry.ts）。
   const isExpiryFilterOn = config.excludeExpiredJobs !== false;
+  // 换算基准唯一权威来自 workSchedule（标准双休月工作日，禁 22 字面量）。
+  // 月→日用 floor（换算值不高于真实等价：10K→454 而非 455，否则「恰好达标」的岗位会被
+  // 取整放大 0.5 元/天 卡死）；日→月 round 到 0.1K。始终按被离开一侧的当前值换算——
+  // 保留另一侧的旧值会在来回切换时把用户刚做的编辑吞掉。
+  const SALARY_TOGGLE_WORK_DAYS = monthlyWorkDaysOf(DEFAULT_WEEKLY_DAYS);
+  const salaryKToDay = (k: number): number => Math.floor((k * 1000) / SALARY_TOGGLE_WORK_DAYS);
+  const salaryDayToK = (d: number): number => Math.round(((d * SALARY_TOGGLE_WORK_DAYS) / 1000) * 10) / 10;
   const toggleSalaryMode = useCallback(() => {
     if (isMonthlySalary) {
-      // 切换为日薪：K元/月 * 1000 / 22 工作日
-      const nextDay = (config.minSalaryPerDay ?? 0) > 0
-        ? config.minSalaryPerDay
-        : (config.minSalaryPerMonth ? Math.round((config.minSalaryPerMonth * 1000) / 22) : 0);
       setConfig({
         minSalaryMode: 'day',
-        minSalaryPerDay: nextDay,
+        minSalaryPerDay: salaryKToDay(config.minSalaryPerMonth ?? 0),
+        minSalaryAbsPerDay: salaryKToDay(config.minSalaryAbsPerMonth ?? 0),
       });
     } else {
-      // 切换为月薪：日薪 * 22 工作日 / 1000 = K元/月，保留 1 位小数
-      const nextMonth = (config.minSalaryPerMonth ?? 0) > 0
-        ? config.minSalaryPerMonth
-        : (config.minSalaryPerDay ? Math.round(((config.minSalaryPerDay * 22) / 1000) * 10) / 10 : 0);
       setConfig({
         minSalaryMode: 'month',
-        minSalaryPerMonth: nextMonth,
+        minSalaryPerMonth: salaryDayToK(config.minSalaryPerDay ?? 0),
+        minSalaryAbsPerMonth: salaryDayToK(config.minSalaryAbsPerDay ?? 0),
       });
     }
-  }, [config.minSalaryMode, config.minSalaryPerDay, config.minSalaryPerMonth, isMonthlySalary, setConfig]);
+  }, [config.minSalaryMode, config.minSalaryPerDay, config.minSalaryPerMonth, config.minSalaryAbsPerDay, config.minSalaryAbsPerMonth, isMonthlySalary, setConfig]);
 
   // ===== 自定义技能（导入 / 新建 / 删除）=====
   const skillImportRef = useRef<HTMLInputElement>(null);
@@ -1598,7 +1600,7 @@ export default function Settings({ isVisible = true }: { isVisible?: boolean }) 
               <div className="sg-item">
                 <span className="field-label">
                   {isMonthlySalary ? '最低月薪（K元/月，0=不限）' : '最低日薪（元/天，0=不限）'}
-                  <Tooltip title={isMonthlySalary ? "薪资区间按最低值计算（如 3k-5k 按 3k 计算）。低于该月薪的岗位将被硬性排除。" : "薪资区间按最低值折算为日薪计算。低于该日薪的岗位将被硬性排除。"}>
+                  <Tooltip title={isMonthlySalary ? "按区间覆盖判定：岗位下限达到该值、或岗位区间覆盖该值（如设 10，岗位 8-12K 覆盖 10）都放行；上限也够不到该值的岗位才被硬性排除。岗位自身下限另受下方「绝对下限」约束。" : "按区间覆盖判定（统一折算为 K元/月 比较）：岗位下限达到该值、或岗位区间覆盖该值都放行；上限也够不到该值的岗位才被硬性排除。岗位自身下限另受下方「绝对下限」约束。"}>
                     <InfoCircleOutlined className="field-label__hint" />
                   </Tooltip>
                 </span>
@@ -1625,7 +1627,32 @@ export default function Settings({ isVisible = true }: { isVisible?: boolean }) 
                       {isMonthlySalary ? 'K元/月' : '元/天'}
                     </span>
                   }
-                  placeholder={isMonthlySalary ? '如 3 或 8.5' : '如 100'}
+                  placeholder={isMonthlySalary ? '如 10 或 8.5' : '如 100'}
+                />
+              </div>
+              <div className="sg-item">
+                <span className="field-label">
+                  {isMonthlySalary ? '绝对下限（K元/月，0=不限）' : '绝对下限（元/天，0=不限）'}
+                  <Tooltip title={isMonthlySalary ? "岗位自身下限不得低于该值：可与「最低月薪」搭配，也可只设本值（只设时即纯底线过滤），且对下限已达标的岗位同样生效。用于拦「3-25K」这类宽区间低底薪岗位——未设置（0）时，只要岗位区间够得到「最低月薪」就会放行。0 = 不限。" : "岗位自身下限（统一折算为 K元/月 后）不得低于该值：可与「最低日薪」搭配，也可只设本值。未设置（0）时，只要岗位区间够得到「最低日薪」就会放行。0 = 不限。"}>
+                    <InfoCircleOutlined className="field-label__hint" />
+                  </Tooltip>
+                </span>
+                <InputNumber
+                  min={0}
+                  max={isMonthlySalary ? 300 : 2000}
+                  step={isMonthlySalary ? 0.1 : 10}
+                  precision={isMonthlySalary ? 1 : 0}
+                  value={isMonthlySalary ? (config.minSalaryAbsPerMonth ?? 0) : (config.minSalaryAbsPerDay ?? 0)}
+                  onChange={(v) => {
+                    if (isMonthlySalary) {
+                      setConfig({ minSalaryAbsPerMonth: v ?? 0 });
+                    } else {
+                      setConfig({ minSalaryAbsPerDay: v ?? 0 });
+                    }
+                  }}
+                  style={{ width: '100%' }}
+                  addonAfter={isMonthlySalary ? 'K元/月' : '元/天'}
+                  placeholder={isMonthlySalary ? '如 8，0 或留空不限' : '如 180，0 或留空不限'}
                 />
               </div>
               <div className="sg-item">

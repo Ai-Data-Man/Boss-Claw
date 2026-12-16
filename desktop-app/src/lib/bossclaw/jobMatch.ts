@@ -150,8 +150,9 @@ export function parseExpectedSalary(profile: Profile | null): SalaryRange {
 
 /**
  * 计算岗位的「日薪等效值」（元/天）。
- * 把任意薪资口径（月 K、元/月、万/月、日薪、时薪）按岗位工作制度折算到统一的「元/天」，
- * 用于「最低日薪」确定性硬约束（与用户设定的 minSalaryPerDay 比较）。
+ * 把任意薪资口径（月 K、元/月、万/月、日薪、时薪）按岗位工作制度折算到统一的「元/天」。
+ * 旧版「最低日薪」硬约束按本值与 minSalaryPerDay 一刀切比较；现行规则 9 已改为区间覆盖判定
+ * （见 salaryFloorBlockReason，日模式下限/上限折算公式与本品保持同口径）。
  * 无法解析（面议 / 无薪资 / 纯占位）返回 null —— 此时不拦截（与 salaryPriority 口径一致：无薪资信号既不抬升也不压低）。
  */
 export function jobDailySalaryFloor(job?: Partial<JobMeta> | null): number | null {
@@ -167,8 +168,8 @@ export function jobDailySalaryFloor(job?: Partial<JobMeta> | null): number | nul
 
 /**
  * 计算岗位的「月薪等效值」（K元/月）。
- * 把任意薪资口径（月 K、元/月、万/月、日薪、时薪）按岗位工作制度折算到统一的「K元/月」，
- * 用于「最低月薪」确定性硬约束（与用户设定的 minSalaryPerMonth 比较，单位 K元/月，支持 1 位小数）。
+ * 把任意薪资口径（月 K、元/月、万/月、日薪、时薪）按岗位工作制度折算到统一的「K元/月」（支持 1 位小数）。
+ * 旧版「最低月薪」硬约束按本值与 minSalaryPerMonth 一刀切比较；现行规则 9 已改为区间覆盖判定（见 salaryFloorBlockReason）。
  * 无法解析（面议 / 无薪资 / 纯占位）返回 null —— 此时不拦截（与 salaryPriority 口径一致：无薪资信号既不抬升也不压低）。
  */
 export function jobMonthlySalaryFloor(job?: Partial<JobMeta> | null): number | null {
@@ -180,6 +181,37 @@ export function jobMonthlySalaryFloor(job?: Partial<JobMeta> | null): number | n
   const monthlyK = range.low;
   return Number.isFinite(monthlyK) ? Math.round(monthlyK * 10) / 10 : null;
 }
+
+/**
+ * 最低薪资硬筛判定（区间覆盖语义，2026-12-15 需求）——纯函数，统一以 K元/月 比较。
+ * 两条独立底线，任一命中即拦截，可任意搭配、也可只设其一：
+ *   ① 目标下限 wanted（>0 时）：岗位上限也够不到 wanted → 完全低于目标，拦截；
+ *      岗位下限达标、或区间覆盖 wanted（下限 < wanted ≤ 上限）都放行。
+ *   ② 绝对下限 absFloor（>0 时）：岗位自身下限低于该值即拦截，防「3-25K」这类宽区间低底薪
+ *      岗位借覆盖放行；对下限已达标的岗位同样生效（不挂在覆盖分支里，避免「8-12K 被拦、
+ *      10-11K 反而放行」的口径矛盾）。
+ * 返回 null = 放行；非 null = 拦截原因文案（unitLabel 如 'K元/月'）。
+ */
+export function salaryFloorBlockReason(
+  low: number,
+  high: number,
+  wanted: number,
+  absFloor: number,
+  unitLabel: string
+): string | null {
+  const fmt = (v: number): number => Math.round(v * 10) / 10;
+  const span = (a: number, b: number): string => (a === b ? `${fmt(a)}` : `${fmt(a)}-${fmt(b)}`);
+  if (wanted > 0 && high < wanted) {
+    return `岗位薪资约 ${span(low, high)} ${unitLabel}，上限已低于设定的最低薪资 ${fmt(wanted)} ${unitLabel}`;
+  }
+  if (absFloor > 0 && low < absFloor) {
+    return `绝对下限拦截：岗位薪资约 ${span(low, high)} ${unitLabel}，岗位下限低于绝对下限 ${fmt(absFloor)} ${unitLabel}`;
+  }
+  return null;
+}
+
+/** 用户视角的月薪↔日薪换算基准（标准双休月工作日，唯一权威来自 workSchedule，禁 22 字面量） */
+const STANDARD_MONTHLY_WORK_DAYS = monthlyWorkDaysOf(DEFAULT_WEEKLY_DAYS);
 
 // ===== 学历等级（用于「JD 要求学历 vs 画像学历」比较）=====
 const DEGREE_LEVEL: Record<string, number> = { 不限: 0, 大专: 1, 本科: 2, 硕士: 3, 博士: 4 };
@@ -605,28 +637,22 @@ function collectHardBlocksFromCtx(ctx: LocalMatchContext): string[] {
       const wanted = imFilter === 'online' ? '线上' : '线下';
       return `岗位要求${required}面试，与设定的「仅${wanted}」冲突`;
     },
-    // 9. 最低薪资（设置 → 元/天 或 元/月；0 表示不限）
-    //    将岗位任意薪资口径折算为「元/天」或「元/月」后低于阈值即硬拦截，确保不合理低薪岗位不进入投递队列。
+    // 9. 最低薪资（设置 → 元/天 或 元/月；0 表示不限）—— 区间覆盖语义（2026-12-15 需求）
+    //    判定统一在 K元/月 单一单位上做：日模式阈值按标准双休基准折算回 K/月（floor 到 0.1K，
+    //    换算值不得高于真实等价，恰好达标的岗位不能被取整卡死），岗位侧 ctx.jdRange 本身即 K/月
+    //    （日薪/时薪岗已按自身工作制度折算）——阈值口径与单个岗位的工作制度无关。
+    //    放行 = 上限够得到目标下限 wanted，且（未设绝对下限 或 岗位下限 ≥ 绝对下限）；
+    //    两条底线可任意搭配、也可只设其一（只设绝对下限 = 纯底线过滤）。
     //    面议 / 无薪资岗位无法折算，按「无薪资信号」处理、不拦截（与 salaryPriority 口径一致）。
     () => {
-      if (config?.minSalaryMode === 'month') {
-        const minSalaryPerMonth = Number(config?.minSalaryPerMonth ?? 0);
-        if (minSalaryPerMonth > 0) {
-          const monthlyFloor = jobMonthlySalaryFloor(job);
-          if (monthlyFloor != null && monthlyFloor < minSalaryPerMonth) {
-            return `岗位月薪约 ${monthlyFloor} K元/月，低于设定的最低月薪 ${minSalaryPerMonth} K元/月`;
-          }
-        }
-      } else {
-        const minSalaryPerDay = Number(config?.minSalaryPerDay ?? 0);
-        if (minSalaryPerDay > 0) {
-          const dailyFloor = jobDailySalaryFloor(job);
-          if (dailyFloor != null && dailyFloor < minSalaryPerDay) {
-            return `岗位日薪约 ${dailyFloor} 元/天，低于设定的最低日薪 ${minSalaryPerDay} 元/天`;
-          }
-        }
-      }
-      return null;
+      const monthly = config?.minSalaryMode === 'month';
+      const wantedRaw = Number(monthly ? config?.minSalaryPerMonth : config?.minSalaryPerDay) || 0;
+      const absRaw = Number(monthly ? config?.minSalaryAbsPerMonth : config?.minSalaryAbsPerDay) || 0;
+      if ((wantedRaw <= 0 && absRaw <= 0) || !ctx.jdRange.valid) return null;
+      const floor1 = (v: number): number => Math.floor(v * 10) / 10;
+      const wanted = monthly ? wantedRaw : floor1((wantedRaw * STANDARD_MONTHLY_WORK_DAYS) / 1000);
+      const absFloor = monthly ? absRaw : floor1((absRaw * STANDARD_MONTHLY_WORK_DAYS) / 1000);
+      return salaryFloorBlockReason(ctx.jdRange.low, ctx.jdRange.high, wanted, absFloor, 'K元/月');
     },
     // 10. JD 截止日期已过（设置 → 排除已过截止日期岗位）
     //     触发源是猎聘 JD 正文末尾的「截止日期：YYYY年MM月DD日」字段（口径见 jobExpiry.ts 唯一权威）。

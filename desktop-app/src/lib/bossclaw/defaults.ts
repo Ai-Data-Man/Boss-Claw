@@ -74,10 +74,14 @@ export const DEFAULT_CONFIG: AppConfig = {
   interviewModeFilter: 'any',
   // 最低薪资筛选单位：'day'（按日薪）| 'month'（按月薪）
   minSalaryMode: 'day',
-  // 最低日薪（元/天，确定性硬约束）：0 = 不限；>0 时岗位折算日薪低于该值即硬性排除（如 50 元/天的不合理岗位）
+  // 最低日薪（元/天，确定性硬约束，区间覆盖语义）：0 = 不限；>0 时岗位区间覆盖该值即放行，上限够不到才排除
   minSalaryPerDay: 0,
-  // 最低月薪（K元/月，确定性硬约束，支持 1 位小数）：0 = 不限；>0 时岗位折算月薪低于该值即硬性排除（如 8 或 8.5 K元/月）
+  // 最低月薪（K元/月，确定性硬约束，区间覆盖语义，支持 1 位小数）：0 = 不限；如设 10，岗位 8-12K 覆盖 10 → 放行
   minSalaryPerMonth: 0,
+  // 绝对下限（月 K元/月 / 日 元/天，0 = 不限）：岗位自身下限的独立底线，可与「最低薪资」
+  // 搭配或单独使用，防「3-25K」这类宽区间低底薪岗位放行
+  minSalaryAbsPerMonth: 0,
+  minSalaryAbsPerDay: 0,
   // 猎头过滤（对齐 AI-BossJob 的 excludeHeadhunters，默认关闭）
   excludeHeadhunters: false,
   // 外包 / 驻场过滤（P2-2）：默认关闭 —— 判定只认「明确证据」，但误伤成本高，交给用户显式开启
