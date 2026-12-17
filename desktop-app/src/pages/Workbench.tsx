@@ -66,10 +66,11 @@ import { detectInterviewMode } from '@/lib/bossclaw/interviewMode';
 import { checkJobNature } from '@/lib/bossclaw/jobNatureFilter';
 import { detectWorkSchedule } from '@/lib/bossclaw/workSchedule';
 import { buildSearchQueue, type SearchQueueItem } from '@/lib/bossclaw/searchUrl';
+import { isRemoteLocation, remoteSearchKeyword } from '@/lib/bossclaw/remoteJobs';
 // 工作台搜索 / 组合筛选 / 排序（纯函数层，回归见 workbench-filter-regression.mjs）
 import { filterJobs, sortJobs, cityOptions, WB_SORT_OPTIONS, type WbSortKey } from '@/lib/bossclaw/workbenchFilter';
 import { buildPlatformSearchQueue, bossCriteriaFromQueueItem, describePlatformCriteria, type PlatformSearchQueueItem } from '@/lib/bossclaw/platformUrls';
-import { collectFaultScope, platformEnabled, platformLabel, platformSupports, sortedEnabledPlatforms, PLATFORM_IDS, type JobPlatform } from '@/lib/bossclaw/platforms';
+import { collectFaultScope, platformEnabled, platformLabel, platformSupports, sanitizeSelectedPlatforms, sortedEnabledPlatforms, PLATFORM_IDS, type JobPlatform } from '@/lib/bossclaw/platforms';
 import {
   effectiveDailyCapFor, dailySentCountFor, isLockedOut,
   cooldownRemaining, classifyRiskCode, humanDelayMs, SAFETY_LIMITS, resolveCooldownMs, nextCooldownUntil,
@@ -427,37 +428,30 @@ export default function Workbench() {
   const cfxActiveRef = useRef(false);
 
   // ===== 多平台适配：当前搜索/采集平台（多选；至少保留一个；仅显示已启用平台，按平台优先级排序）=====
+  // 持久化在 useAppStore（重启保持勾选）。旧实现是组件 useState：应用一重启就回落成
+  // 仅首个启用平台，勾选的猎聘/智联静默丢失、当批采集只跑 BOSS。读取统一走净化：
+  // 剔除其后被禁用/非法的平台，空值回填首个启用平台（取代旧的「设置变更剔除」副作用）。
   const enabledPlatforms = useMemo<JobPlatform[]>(() => sortedEnabledPlatforms(config), [config]);
-  const [searchPlatforms, setSearchPlatforms] = useState<JobPlatform[]>(() => {
-    const enabled = sortedEnabledPlatforms(config);
-    return enabled.length ? [enabled[0]] : ['boss'];
-  });
+  const storedWorkbenchPlatforms = useAppStore((s) => s.workbenchPlatforms);
+  const setWorkbenchPlatforms = useAppStore((s) => s.setWorkbenchPlatforms);
+  const searchPlatforms = useMemo(
+    () => sanitizeSelectedPlatforms(storedWorkbenchPlatforms, config),
+    [storedWorkbenchPlatforms, config],
+  );
   // 用户全部取消/所选平台全部被禁用时，自动回填第一个已启用平台，保证至少有一个
   const handleSearchPlatformsChange = useCallback((vals: JobPlatform[]) => {
     if (!vals.length) {
       const first = sortedEnabledPlatforms(config)[0];
       if (first) {
         message.info(`至少选择一个平台，已自动回填到「${platformLabel(first)}」`);
-        setSearchPlatforms([first]);
+        setWorkbenchPlatforms([first]);
       } else {
-        setSearchPlatforms([]);
+        setWorkbenchPlatforms([]);
       }
       return;
     }
-    setSearchPlatforms(vals);
-  }, [config]);
-  useEffect(() => {
-    // 设置页关闭了某些平台 → 从已选项里剔除失效项
-    const filtered = searchPlatforms.filter((p) => platformEnabled(config, p));
-    if (filtered.length !== searchPlatforms.length) {
-      if (filtered.length === 0) {
-        const first = sortedEnabledPlatforms(config)[0];
-        setSearchPlatforms(first ? [first] : []);
-      } else {
-        setSearchPlatforms(filtered);
-      }
-    }
-  }, [config, searchPlatforms]);
+    setWorkbenchPlatforms(vals);
+  }, [config, setWorkbenchPlatforms]);
 
   // ===== 防封号：限速器 + 投递节奏 =====
   // 限速器（pacer）与「连续投递计数」**不在本组件持有一份**：二者都是账号级保护，必须与
@@ -2072,25 +2066,34 @@ export default function Workbench() {
   type CollectOutcome = 'done' | 'skip' | 'abort';
 
   const runCamoufoxCollect = async (platform: JobPlatform = 'boss', runIds?: string[]): Promise<CollectOutcome> => {
-    if (cfxActiveRef.current) return 'skip';
+    // 入口检查拒绝时必须收口定向重采的卡片：任务页点「重新采集」会先把卡片置为「已加入采集队列」，
+    // 这里只弹 toast 就返回，卡片会永远停在排队态、按钮被禁用（「该任务正在执行中」），日志也不留痕迹
+    // （2026-12-18 现场：风控冷却期内点「重新采集」后卡片一直显示排队，看起来像毫无反应）。
+    const refuse = (tip: string): CollectOutcome => {
+      addLog('warn', `${tip}（${platformLabel(platform)}）`);
+      message.warning(tip);
+      if (runIds?.length) settleCollectRuns(runIds, `未执行：${tip}`);
+      return 'skip';
+    };
+    if (cfxActiveRef.current) return refuse('已有采集正在执行，请稍后再试');
     ingestedSeenRef.current = new Set(); // 新一采集批重置去重，允许重新扫描
     const cfg0 = useSettingsStore.getState().config;
     const cfx0 = cfg0.camoufox || { enabled: false, os: 'windows', pages: 1, prefer: false };
-    if (!cfx0.enabled) { message.warning('请在「设置 → Camoufox 隐身引擎」启用后再使用'); return 'skip'; }
+    if (!cfx0.enabled) return refuse('请在「设置 → Camoufox 隐身引擎」启用后再使用');
     if (isLockedOut(cfg0)) {
       message.warning(`账号处于冷却期（剩余约 ${Math.ceil(cooldownRemaining(cfg0) / 60000)} 分钟），暂不能隐身采集`);
       return 'skip';
+      return refuse(`账号处于冷却期（剩余约 ${Math.ceil(cooldownRemaining(cfg0) / 60000)} 分钟），暂不能隐身采集`);
     }
-    if (!profile) { message.warning('请先在简历中心生成职业画像'); return 'skip'; }
+    if (!profile) return refuse('请先在简历中心生成职业画像');
     // 无关键字采集不依赖「投递方向」（方向仅提供关键词），故该模式下不强制先确认方向
-    if (!cfg0.collectWithoutKeyword && !directionPlan?.confirmed) { message.warning('请先到「投递方向」确认方向'); return 'skip'; }
+    if (!cfg0.collectWithoutKeyword && !directionPlan?.confirmed) return refuse('请先到「投递方向」确认方向');
     if (cfg0.collectWithoutKeyword) addLog('warn', NO_KEYWORD_SETUP_REMINDER);
     const st = await camoufoxStatus(platform);
-    if (!st.ready) { message.warning('Camoufox 引擎未就绪：' + (st.message || '请到设置页检测并安装 camoufox')); return 'skip'; }
+    if (!st.ready) return refuse('Camoufox 引擎未就绪：' + (st.message || '请到设置页检测并安装 camoufox'));
     if (!st.engine?.loggedIn) {
-      message.warning(`平台「${platformLabel(platform)}」未登录 Camoufox，请先到「设置 → 招聘平台」扫码登录后再采集`);
       // 登录墙属「当前平台」本地故障：其它平台登录态各自独立，不受影响（BossHunter orchestrator 口径）
-      return 'skip';
+      return refuse(`平台「${platformLabel(platform)}」未登录 Camoufox，请先到「设置 → 招聘平台」扫码登录后再采集`);
     }
     if (platform === 'boss') await loadBossCityCodes();
     const queue = platform === 'boss'
@@ -2163,7 +2166,8 @@ export default function Workbench() {
       lastCode = null; // 每组重置：故障范围判定与 catch 兜底只看本组结果，避免沿用上一组残留码
       try {
         // M-11：透传断点续采 TTL 配置（仅 platforms 非敏感子集；严禁整份 config，含 API Key）
-        const result = await camoufoxSearch(item.keyword, cityCode, cfx0.pages || 1, cfx0.os, platform, itemCriteria, forceRecheck, { platforms: config.platforms });
+        const query = isRemoteLocation(item.location) ? remoteSearchKeyword(item.keyword) : item.keyword;
+        const result = await camoufoxSearch(query, cityCode, cfx0.pages || 1, cfx0.os, platform, itemCriteria, forceRecheck, { platforms: config.platforms });
         if (result.skipped) {
           // 断点续采命中：既非失败、也非「无岗位」，单独记账便于用户理解「为什么没采」
           addLog('info', `「${keywordLabel(item.keyword)}」跳过本次采集：${result.message || '近期已采过（断点续采）'}`);
@@ -2344,9 +2348,14 @@ export default function Workbench() {
     void (async () => {
       for (const pf of targets) {
         // 中途有手动采集介入则不再启动剩余平台（各引擎入口自带 busy 防御）
-        if (visualActiveRef.current || cfxActiveRef.current) break;
+        // 被挡下的平台若带着定向重采的卡片，同样要收口，不能留在「已加入采集队列」
+        const pendingIds = runIdsAll?.filter((id) => String(id).split('_')[1] === pf);
+        if (visualActiveRef.current || cfxActiveRef.current) {
+          if (pendingIds?.length) settleCollectRuns(pendingIds, '未执行：采集执行中，请稍后重试');
+          break;
+        }
         // 只把属于该平台的 runId 传下去（空数组会被视为「整批」，故此处必须过滤）
-        const ids = runIdsAll?.filter((id) => String(id).split('_')[1] === pf);
+        const ids = pendingIds;
         let outcome: CollectOutcome = 'done';
         try {
           outcome = await runCollectFor(pf, ids);

@@ -93,6 +93,9 @@ const SUITES = [
   'scheduled-chat-regression.mjs',
   'watchlist-regression.mjs',
   'watchlist-ui-smoke.mjs',
+  // 2026-12-18：工作台平台多选持久化 —— 读取时净化（剔除其后被禁用的平台 / 去重 / 按优先级排序 /
+  // 空值回填首个启用平台）+ 经 useAppStore persist 落盘后读回一致（原缺陷：组件内存态，重启后回落只选 BOSS）
+  'workbench-platforms-regression.mjs',
   // 2026-12-15：最低薪资硬筛改区间覆盖语义（目标下限落在岗位区间内即达标，绝对下限另设）——
   // 真实 Settings 页渲染 + 输入/单位切换/窄栏布局断言 + 截图
   'salary-floor-ui-smoke.mjs',
