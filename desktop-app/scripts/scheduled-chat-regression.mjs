@@ -369,6 +369,19 @@ for (const reply of [false, true]) {
   }
 }
 
+{
+  resetStores();
+  const failed = { ...mkJob(59), status: 'failed', retryable: true, error: '此前无入口' };
+  chatResults = [closedResult(59)];
+  useDataStore.getState().setPending([failed]);
+  useAutoChatStore.getState().chatOne(failed);
+  ok('E19 失败岗位显式单步后能收口', await settle(() => !chatRunning()));
+  eq('E19 新鲜关闭证据将可重试失败收口为 skipped', pendingOf('p59')?.status, 'skipped');
+  eq('E19 关闭后不可重试', pendingOf('p59')?.retryable, false);
+  ok('E19 记录关闭证据时间', pendingOf('p59')?.closedDetectedAt > 0);
+  eq('E19 不伪造发送时间', pendingOf('p59')?.sentAt, undefined);
+}
+
 // ===== E9 setWatch 关闭态拒启（store 层门控，覆盖 UI 外入口）=====
 {
   resetStores({ hrAutoReply: false });

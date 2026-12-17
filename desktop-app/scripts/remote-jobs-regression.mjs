@@ -11,7 +11,8 @@
 //   ② 远程开启：队列形态 / 语义闸正反例 / 硬约束豁免 / 无关键字边界 符合修复 spec A2–A7
 //
 // 用法：node scripts/remote-jobs-regression.mjs   （EXIT 0 = 全通过，1 = 有失败）
-import { build } from 'esbuild';
+import { build, transform } from 'esbuild';
+import vm from 'node:vm';
 import { mkdtempSync, rmSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -98,6 +99,38 @@ try {
     const q = m.buildPlatformSearchQueue(pf, plan, cfgRemote);
     ok(`A2 ${pf} 远程队列项 location=远程且关键词带前缀`, q.length > 0 && q.every((x) => x.location === '远程' && decodeURIComponent(x.url).includes('远程')), q[0] && q[0].url);
     ok(`A2 ${pf} 远程 URL 不含具体城市参数（全国/无城市段）`, q.every((x) => !/[?&]jobArea=\d/.test(x.url) && !/jl\d+/.test(x.url)));
+  }
+
+  // 实际工作台采集函数应把远程查询传给桥，不只把前缀写在未使用的 URL 里。
+  const workbench = readFileSync(join(root, 'src/pages/Workbench.tsx'), 'utf8');
+  const collectStart = workbench.indexOf('  const runCamoufoxCollect = async');
+  const collectEnd = workbench.indexOf('\n  const camoufoxJobToMeta', collectStart);
+  const collectCode = await transform(workbench.slice(collectStart, collectEnd) + '\nglobalThis.run = runCamoufoxCollect;', { loader: 'ts' });
+  for (const [location, keyword, expected] of [
+    ['远程', 'Java 开发', '远程Java 开发'], ['远程', '远程开发', '远程开发'], ['武汉', 'Java 开发', 'Java 开发'],
+  ]) {
+    const calls = [];
+    const config = { camoufox: { enabled: true, pages: 1, os: 'windows' }, platforms: {} };
+    const context = vm.createContext({
+      config, profile: {}, directionPlan: { confirmed: true }, cfxActiveRef: { current: false },
+      ingestedSeenRef: { current: new Set() }, useSettingsStore: { getState: () => ({ config }) },
+      isLockedOut: () => false, message: { warning() {} },
+      camoufoxStatus: async () => ({ ready: true, engine: { loggedIn: true } }), loadBossCityCodes: async () => {},
+      filterQueueByRunIds: (_platform, queue) => queue,
+      buildSearchQueue: () => [{ keyword, location, employmentType: '全职' }],
+      setCfxCollecting() {}, addLog() {}, resolveCityCode: () => location === '武汉' ? '101200100' : '',
+      bossCriteriaFromQueueItem: () => ({}), describePlatformCriteria: () => '', platformLabel: value => value,
+      collectRunId: () => 'offline', markCollectRun() {},
+      camoufoxSearch: async (...args) => { calls.push(args); return { ok: true, jobs: [] }; },
+      collectFaultScope: () => 'platform', isCamoufoxStopCode: () => false, isCamoufoxEnvCode: () => false,
+      keywordLabel: value => value, sleep: async () => {}, settleCollectRuns() {}, recomputeStats() {},
+      useAppStore: { getState: () => ({ autoAssist: false }) },
+      isRemoteLocation: m.isRemoteLocation, remoteSearchKeyword: m.remoteSearchKeyword,
+    });
+    vm.runInContext(collectCode.code, context);
+    await context.run('boss');
+    ok(`A2 实际 Camoufox 请求关键词 ${location}/${keyword}`, calls.length === 1 && calls[0][0] === expected, JSON.stringify(calls));
+    ok(`A2 实际 Camoufox 请求城市 ${location}`, calls[0]?.[1] === (location === '武汉' ? '101200100' : '100010000'));
   }
 
   // ===== A3/A4 语义闸 =====

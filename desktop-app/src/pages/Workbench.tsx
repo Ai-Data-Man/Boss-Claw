@@ -66,6 +66,7 @@ import { detectInterviewMode } from '@/lib/bossclaw/interviewMode';
 import { checkJobNature } from '@/lib/bossclaw/jobNatureFilter';
 import { detectWorkSchedule } from '@/lib/bossclaw/workSchedule';
 import { buildSearchQueue, type SearchQueueItem } from '@/lib/bossclaw/searchUrl';
+import { isRemoteLocation, remoteSearchKeyword } from '@/lib/bossclaw/remoteJobs';
 // 工作台搜索 / 组合筛选 / 排序（纯函数层，回归见 workbench-filter-regression.mjs）
 import { filterJobs, sortJobs, cityOptions, WB_SORT_OPTIONS, type WbSortKey } from '@/lib/bossclaw/workbenchFilter';
 import { buildPlatformSearchQueue, bossCriteriaFromQueueItem, describePlatformCriteria, type PlatformSearchQueueItem } from '@/lib/bossclaw/platformUrls';
@@ -2163,7 +2164,8 @@ export default function Workbench() {
       lastCode = null; // 每组重置：故障范围判定与 catch 兜底只看本组结果，避免沿用上一组残留码
       try {
         // M-11：透传断点续采 TTL 配置（仅 platforms 非敏感子集；严禁整份 config，含 API Key）
-        const result = await camoufoxSearch(item.keyword, cityCode, cfx0.pages || 1, cfx0.os, platform, itemCriteria, forceRecheck, { platforms: config.platforms });
+        const query = isRemoteLocation(item.location) ? remoteSearchKeyword(item.keyword) : item.keyword;
+        const result = await camoufoxSearch(query, cityCode, cfx0.pages || 1, cfx0.os, platform, itemCriteria, forceRecheck, { platforms: config.platforms });
         if (result.skipped) {
           // 断点续采命中：既非失败、也非「无岗位」，单独记账便于用户理解「为什么没采」
           addLog('info', `「${keywordLabel(item.keyword)}」跳过本次采集：${result.message || '近期已采过（断点续采）'}`);

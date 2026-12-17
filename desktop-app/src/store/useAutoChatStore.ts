@@ -890,7 +890,8 @@ async function chatJob(item: PendingItem, run: EngineRun): Promise<ChatJobOutcom
       const current = useDataStore.getState().pending.find((p) => p.id === item.id);
       if (current?.needsReview || current?.riskBlocked) return 'stop';
       const nowContacted = current?.status === 'sent' || Boolean(current?.sentAt || current?.replySentAt);
-      if (current && !nowContacted && ['approved', 'approved_queue', 'opened'].includes(current.status)) {
+      if (current && !nowContacted && (['approved', 'approved_queue', 'opened'].includes(current.status)
+        || (current.status === 'failed' && current.retryable !== false))) {
         updatePending(item.id, closedSkipPatch(closed));
       }
       addChatLog({ level: 'warn', stage: 'skip', jobId, jobTitle: title, company,
