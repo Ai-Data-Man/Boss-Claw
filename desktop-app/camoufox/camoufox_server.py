@@ -1541,6 +1541,7 @@ def _enter_chat(page, timeout: int = 28):
     no_btn = 0
     first_dialog_opened = False
     while time.time() < deadline:
+        waiting_chat = False
         # 1) 输入框已就绪 → 命中
         for p in _all_pages(page):
             if p not in chat_pages:
@@ -1567,6 +1568,13 @@ def _enter_chat(page, timeout: int = 28):
                 if _chat_form(p) == 'dialog' and (p is not page or not first_dialog_opened):
                     return None, {'code': 500, 'message': '无法核实首次沟通弹窗来自当前岗位入口，已停止发送'}
                 return p, inp
+            if _is_chat_url(p.url):
+                waiting_chat = True
+        if waiting_chat:
+            # 已交接到聊天页，入口按钮消失是正常现象；等待同页编辑器，不回头查岗位按钮。
+            no_btn = 0
+            human_sleep(0.55, 0.4, 0.25)
+            continue
         # 2) 外部网申岗位 → 跳过
         if _external_apply_hit(page):
             return None, {"code": 600, "external": True, "message": "该岗位为外部网申，无法在 BOSS 聊天中自动沟通，跳过"}

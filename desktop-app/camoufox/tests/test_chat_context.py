@@ -217,6 +217,57 @@ class ChatContextRegression(unittest.TestCase):
         self.assertEqual(loc.get_attribute('id'), 'chat-input')
         self.assertEqual(server._chat_header_identity(target)['recruiter'], '测试招聘者')
 
+    def test_enter_chat_waits_for_delayed_input_after_same_tab_navigation(self):
+        self.context.unroute('**/*')
+        def respond(route):
+            if '/web/geek/chat' in route.request.url:
+                route.fulfill(status=200, content_type='text/html', body=document(
+                    '<div>加载中，请稍候</div>',
+                    'setTimeout(() => {document.body.innerHTML=' + json.dumps(CHAT) + ';}, 500);'))
+            else:
+                route.fulfill(status=200, content_type='text/html', body=document(
+                    DETAIL, "document.querySelector('#communication-entry').onclick=()=>location.href='/web/geek/chat';"))
+        self.context.route('**/*', respond)
+        self.page.goto('https://www.zhipin.com/job_detail/offline.html', wait_until='domcontentloaded')
+        with self.fast_poll():
+            target, loc = server._enter_chat(self.page, timeout=3)
+        self.assertIs(target, self.page, loc)
+        self.assertIn('/web/geek/chat', target.url)
+        self.assertEqual(loc.get_attribute('id'), 'chat-input')
+        self.assertEqual(server._chat_header_identity(target)['recruiter'], '测试招聘者')
+
+    def test_enter_chat_delayed_input_keeps_original_timeout_without_button_lookup(self):
+        self.context.unroute('**/*')
+        self.context.route('**/*', lambda route: route.fulfill(status=200,
+            content_type='text/html', body=document('<div>加载中，请稍候</div>')))
+        self.page.goto('https://www.zhipin.com/web/geek/chat', wait_until='domcontentloaded')
+        with self.fast_poll(), patch.object(server, '_chat_button_state') as button:
+            target, error = server._enter_chat(self.page, timeout=0.2)
+        self.assertIsNone(target)
+        self.assertEqual(error['code'], 500)
+        button.assert_not_called()
+
+    def test_enter_chat_chat_loading_still_stops_for_verification(self):
+        self.context.unroute('**/*')
+        self.context.route('**/*', lambda route: route.fulfill(status=200,
+            content_type='text/html', body=document('<div>请完成验证</div>')))
+        self.page.goto('https://www.zhipin.com/web/geek/chat', wait_until='domcontentloaded')
+        with self.fast_poll(), patch.object(server, '_chat_button_state') as button:
+            target, error = server._enter_chat(self.page, timeout=0.2)
+        self.assertIsNone(target)
+        self.assertEqual(error['code'], 35)
+        button.assert_not_called()
+
+    def test_enter_chat_does_not_treat_other_host_as_waiting_boss_chat(self):
+        self.context.unroute('**/*')
+        self.context.route('**/*', lambda route: route.fulfill(status=200,
+            content_type='text/html', body=document('<div>加载中，请稍候</div>')))
+        self.page.goto('https://fixtures.invalid/web/geek/chat', wait_until='domcontentloaded')
+        with self.fast_poll():
+            target, error = server._enter_chat(self.page, timeout=1)
+        self.assertIsNone(target)
+        self.assertEqual(error['code'], 404)
+
     def test_enter_chat_new_popup_returns_popup_and_its_input(self):
         self.context.unroute('**/*')
         self.context.route('**/*', lambda route: route.fulfill(status=200, content_type='text/html', body=document(CHAT)))
