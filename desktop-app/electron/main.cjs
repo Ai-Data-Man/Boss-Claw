@@ -977,6 +977,9 @@ safeHandle('jc:camoufox-restart', async (_event, platform) => {
 
 // 渲染层调用隐身引擎桥（search/send/login），统一转发 127.0.0.1 请求
 safeHandle('jc:camoufox-call', async (_event, action, payload) => {
+  const beforeDispatch = (failure) => action === 'send'
+    ? { ...failure, outcome: 'failed', sent: false, retryable: true }
+    : failure;
   // ── 出站文本闸门（事故 A2，唯一必经点）────────────────────────────────
   // 渲染层有多条发送路径（跟聊、招呼语、人工发送、外部通道），只有主进程这一层全都必经：
   // 任何要发到 HR 面前的文本先过校验，拦截 [object Object] / JSON 文本 / undefined 字面量 /
@@ -991,25 +994,25 @@ safeHandle('jc:camoufox-call', async (_event, action, payload) => {
     const check = validateOutboundText(payload && payload[outboundField]);
     if (!check.ok) {
       dlog('warn', 'outbound text rejected', { action, field: outboundField, code: check.code, message: check.message });
-      return { ok: false, code: check.code, error: check.message, rejected: true };
+      return beforeDispatch({ ok: false, code: check.code, error: check.message, rejected: true });
     }
     payload = Object.assign({}, payload, { [outboundField]: check.text });
   }
   const python = await detectPython();
-  if (!python) return { ok: false, error: '未检测到 Python 环境' };
+  if (!python) return beforeDispatch({ ok: false, error: '未检测到 Python 环境' });
   const env = await ensureCamoufoxDeps(python);
-  if (env.installing) return { ok: false, installing: true, error: env.message || '隐身引擎依赖安装中，请稍候再试' };
+  if (env.installing) return beforeDispatch({ ok: false, installing: true, error: env.message || '隐身引擎依赖安装中，请稍候再试' });
   const readyPython = env.python || python;
   const available = await checkCamoufoxEngine(readyPython);
-  if (!available) return { ok: false, error: '隐身引擎未就绪（本地浏览器不可复用，请安装 Camoufox 隐身引擎内核）' };
+  if (!available) return beforeDispatch({ ok: false, error: '隐身引擎未就绪（本地浏览器不可复用，请安装 Camoufox 隐身引擎内核）' });
   if (!camoufoxProcess) {
     const r = await startCamoufoxBridge(readyPython);
-    if (!r.running) return { ok: false, error: r.error || '桥启动失败' };
+    if (!r.running) return beforeDispatch({ ok: false, error: r.error || '桥启动失败' });
   }
   // view = 隐身查看岗位（可见窗口 + Cookie 注入，桥内 230s 兜底 < 此处 240s 超时）
   const pathMap = { search: '/search', send: '/send', chat: '/chat', chatWatch: '/chat-watch', login: '/login', logout: '/logout', view: '/view', clear: '/clear', platforms: '/platforms', progress: '/collection-progress' };
   const apiPath = pathMap[action];
-  if (!apiPath) return { ok: false, error: `unknown action: ${action}` };
+  if (!apiPath) return beforeDispatch({ ok: false, error: `unknown action: ${action}` });
   try {
     const res = await fetch(`http://127.0.0.1:${CAMOUFOX_PORT}${apiPath}?token=${CAMOUFOX_TOKEN}`, {
       method: 'POST',

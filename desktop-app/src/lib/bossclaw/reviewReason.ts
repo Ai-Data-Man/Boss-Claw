@@ -45,6 +45,12 @@ export function classifyReviewReason(reason?: string | null): ReviewReason {
   return 'no_bubble';
 }
 
+export function parseReviewReason(reason: unknown): ReviewReason {
+  return typeof reason === 'string' && Object.prototype.hasOwnProperty.call(REVIEW_REASON_META, reason)
+    ? reason as ReviewReason
+    : 'no_bubble';
+}
+
 export function reviewReasonLabel(reason?: string | null): string {
   return REVIEW_REASON_META[classifyReviewReason(reason)].label;
 }

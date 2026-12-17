@@ -38,6 +38,7 @@ import { claimDelivery, isDeliveryClaimed, releaseDelivery } from '@/lib/bosscla
 import { hrReplyConvKey, notifyHrReply } from '@/lib/notify';
 import { autoOutcomePatch } from '@/lib/bossclaw/outcome';
 import { relevanceGate } from '@/lib/bossclaw/relevance';
+import { parseReviewReason } from '@/lib/bossclaw/reviewReason';
 import type { PendingItem, ImageResume, JobPlatform, ProgressStage } from '@/lib/bossclaw/types';
 
 type ChatJobOutcome = 'success' | 'failed' | 'stop' | 'continue' | 'retry';
@@ -493,7 +494,7 @@ async function aiReplyAndSend(args: {
  * 「发送前取消」守卫失效。*/
 async function chatJob(item: PendingItem, run: EngineRun): Promise<ChatJobOutcome> {
   const current = useDataStore.getState().pending.find((p) => p.id === item.id);
-  if (!current || current.status === 'watchlisted') return 'continue';
+  if (!current || current.status === 'watchlisted' || current.needsReview || current.riskBlocked) return 'continue';
   item = current;
   const { updatePending } = useDataStore.getState();
   const { addLog, addChatLog } = useRuntimeLogsStore.getState();
@@ -566,7 +567,10 @@ async function chatJob(item: PendingItem, run: EngineRun): Promise<ChatJobOutcom
       jobTitle: item.job?.title || '',
       resumeImages,
     };
-    const initial = await chatWithEngineRecovery(() => camoufoxChat(jobId, greeting, baseOpts), title, platform);
+    const contacted = item.status === 'sent' || Boolean(item.sentAt || item.replySentAt);
+    if (contacted && platform !== 'boss') return 'continue';
+    const initial = await chatWithEngineRecovery(() => camoufoxChat(jobId, greeting,
+      contacted ? { ...baseOpts, mode: 'check' } : baseOpts), title, platform);
       // Camoufox 引擎不可用（多次重启失败 / 永久性未就绪）→ 自动停止自动沟通（不误触关闭即停，也不标记岗位为死失败）
       if (initial.dead) {
         // 永久性原因（内核未装/无 Python）：写明原因与安装指引；瞬态故障维持原口径
@@ -687,12 +691,18 @@ async function chatJob(item: PendingItem, run: EngineRun): Promise<ChatJobOutcom
     }
     // 已与 HR 建立会话且无需回复（code 701）→ 不重复发打招呼语，标记跳过并收口
     if (result.alreadyChatted || result.code === 701) {
-      updatePending(item.id, { status: 'skipped', error: '已建立会话，跳过重复打招呼', retryable: false });
+      updatePending(item.id, { status: contacted ? item.status : 'skipped', error: '已建立会话，跳过重复打招呼', retryable: false });
       addChatLog({
         level: 'warn', stage: 'skip', jobId, jobTitle: title, company,
         msg: '已与该 HR 建立会话且最后一条是我方消息，跳过重复打招呼（避免打扰）',
       });
       addLog('warn', `跳过重复打招呼：${title}`);
+      return 'continue';
+    }
+
+    if (contacted && result.ok && !result.needsReply) {
+      addChatLog({ level: 'info', stage: 'skip', jobId, jobTitle: title, company,
+        msg: '已有发送记录，本次仅核对会话，不重复发送首次招呼' });
       return 'continue';
     }
 
@@ -705,7 +715,7 @@ async function chatJob(item: PendingItem, run: EngineRun): Promise<ChatJobOutcom
     if (platform === 'boss' && result.needsReply && useSettingsStore.getState().config.hrAutoReply === false) {
       const hrMessage = String(result.hrLastMessage || '').trim();
       updatePending(item.id, {
-        status: 'skipped',
+        status: contacted ? item.status : 'skipped',
         error: 'HR 已回复：按设置不自动跟聊，请在会话中手动处理',
         retryable: false,
       });
@@ -821,6 +831,19 @@ async function chatJob(item: PendingItem, run: EngineRun): Promise<ChatJobOutcom
 
     const code = result.code ?? null;
     const msg = String(result.message || result.error || '自动沟通失败');
+    if (result.needsReview || code === 501) {
+      updatePending(item.id, {
+        status: 'failed', error: msg, retryable: false,
+        needsReview: true, reviewReason: parseReviewReason(result.reviewReason),
+        riskBlocked: isCamoufoxStopCode(code) || code === 602,
+      });
+      if (isCamoufoxStopCode(code)) {
+        useSettingsStore.getState().setConfig({ pausedUntil: nextCooldownUntil(useSettingsStore.getState().config, classifyRiskCode(code)) });
+      }
+      addChatLog({ level: 'warn', stage: 'confirm', jobId, jobTitle: title, company,
+        msg: '发送结果待核实，自动沟通已停止，请人工核对，禁止自动重发', errorDetail: msg });
+      return 'stop';
+    }
     const isRiskStop = isCamoufoxStopCode(code) || code === 35;
     if (isRiskStop) {
       updatePending(item.id, { status: 'failed', error: msg, retryable: false, riskBlocked: true });
@@ -1413,7 +1436,7 @@ export const useAutoChatStore = create<AutoChatState>((set) => ({
             : BATCH_ELIGIBLE;
           const basePool = rerankPending(data.pending, loopCfg).filter(
             (p: PendingItem) =>
-              eligibleStatuses.includes(p.status) &&
+              eligibleStatuses.includes(p.status) && !p.needsReview && !p.riskBlocked &&
               // HR 已明确拒绝（AI 跟聊判定）的会话不再投递
               !p.hrRejectedAt &&
               !run.processedIds.has(p.id) &&
@@ -1562,6 +1585,10 @@ export const useAutoChatStore = create<AutoChatState>((set) => ({
     const current = useDataStore.getState().pending.find((p) => p.id === item.id);
     if (!current || current.status === 'watchlisted') {
       useRuntimeLogsStore.getState().addChatLog({ level: 'warn', stage: 'system', msg: '关注暂存或已移除的岗位不能直接沟通，请先明确加入投递队列' });
+      return;
+    }
+    if (current.needsReview || current.riskBlocked) {
+      useRuntimeLogsStore.getState().addChatLog({ level: 'warn', stage: 'system', msg: '该岗位需人工核对发送结果或风控，不能直接自动沟通' });
       return;
     }
     item = current;

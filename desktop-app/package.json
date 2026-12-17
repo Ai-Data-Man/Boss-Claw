@@ -29,6 +29,7 @@
     "lint:fix": "eslint src electron scripts --fix",
     "test:all": "node scripts/test-all.mjs",
     "test:queue-store": "node scripts/queue-store-regression.mjs",
+    "test:first-contact": "node scripts/first-contact-regression.mjs --python",
     "test:ipc": "node scripts/ipc-channel-parity.mjs",
     "test:theme-vars": "node scripts/theme-vars-regression.mjs",
     "test:context-budget": "node scripts/context-budget-regression.mjs",

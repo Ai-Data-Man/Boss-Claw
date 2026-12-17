@@ -50,13 +50,13 @@ try {
   const outfile = join(temporary, 'routing.cjs');
   await build({
     stdin: {
-      contents: "export { shouldPreferStealthChannel } from './src/lib/bossclaw/engineRouting';",
+      contents: "export { shouldPreferStealthChannel } from './src/lib/bossclaw/engineRouting'; export { resolveFirstContactResult } from './src/lib/bossclaw/firstContactResult';",
       loader: 'ts', resolveDir: root,
     },
     bundle: true, format: 'cjs', platform: 'node', outfile, logLevel: 'silent',
     alias: { '@': join(root, 'src') }, tsconfig: join(root, 'tsconfig.json'),
   });
-  const { shouldPreferStealthChannel } = require(outfile);
+  const { shouldPreferStealthChannel, resolveFirstContactResult } = require(outfile);
   const TRUTH = [
     [{ camoufox: { enabled: true, prefer: true }, engineMode: 'webview' }, true, 'prefer 遗留开关（旧行为不变）'],
     [{ camoufox: { enabled: true, prefer: false }, engineMode: 'camoufox' }, true, 'engineMode=camoufox 显式切引擎'],
@@ -84,7 +84,7 @@ try {
   const camoufox = readFileSync(join(root, 'src', 'lib', 'bossclaw', 'camoufox.ts'), 'utf8');
   ok('B4 camoufoxSend 载荷带 platform 与非 BOSS job 字段', /export function camoufoxSend\([\s\S]{0,200}platform: string = 'boss'[\s\S]{0,600}jobTitle: job\.title \|\| ''/.test(camoufox));
   ok('B4 Workbench 投递调用传 platform 与 job 字段', /camoufoxSend\(jobId, greeting, cfx0\.os, pf, \{/.test(wb));
-  ok('B5 外部网申（external/code 600）→ skipped 而非 failed+暂停', /result\.external === true \|\| code === 600[\s\S]{0,300}status: 'skipped'/.test(wb));
+  ok('B5 外部网申被识别为 external（工作台落账行为见 first-contact-regression）', resolveFirstContactResult({ ok: false, external: true, code: 600 }, 'boss').kind === 'external');
 
   // ===== A1–A5 待沟通队列删除出口 =====
   const ac = codeOnly(readFileSync(join(root, 'src', 'pages', 'AutoChat.tsx'), 'utf8'));
@@ -141,7 +141,7 @@ try {
   ok('F1 渲染层 camoufoxCall 注入 backgroundMode（请求级下发）', /merged\.background = useSettingsStore\.getState\(\)\.config\.camoufox\?\.backgroundMode !== 'visible'/.test(camoufoxTs));
   ok('F1 设置默认后台（defaults）+ 类型', /backgroundMode\?: 'background' \| 'visible'/.test(readFileSync(join(root, 'src', 'lib', 'bossclaw', 'types.ts'), 'utf8')) && /backgroundMode: 'background',/.test(readFileSync(join(root, 'src', 'lib', 'bossclaw', 'defaults.ts'), 'utf8')));
   ok('F2 身份 500 带诊断（identityProbe）', /"identityProbe": probe/.test(pySrc));
-  ok('F2 弹窗形态+双空放行（page_url 入参）', /on_job_detail and not exp_name and not exp_company:/.test(pySrc));
+  ok('F2 弹窗也不绕过空身份校验（行为见 Python identity/chat_context）', !/on_job_detail and not exp_name and not exp_company:/.test(pySrc));
   ok('F2 头部候选含 2026-12 新结构（真机取证：旧候选 0 命中致 500）', pySrc.includes('.top-info-content,[class*="top-info-content"],.user-info-wrap') && /companyNewStyle/.test(pySrc));
   ok('F5 系统消息过滤含竞争者 PK 通知（真机实证：三岗位打招呼被它劫持成分跟聊等待）', /你与该职位竞争者|竞争者PK|超过竞争者/.test(pySrc) && pySrc.includes('查看详细分析'));
   ok('F5 count 只认真实 HR 消息（只有系统通知的会话不算已建立，须发打招呼）', pySrc.includes('if (fromHr && !sys) {'));
@@ -154,7 +154,7 @@ try {
   ok('F3 主进程 pathMap 含 view', /view: '\/view'/.test(readFileSync(join(root, 'electron', 'main.cjs'), 'utf8')));
   ok('F3 camoufoxView（background=false 恒可见）', /export function camoufoxView\(/.test(camoufoxTs) && /camoufoxCall\('view', \{ url, platform, os: os \|\| undefined, background: false \}\)/.test(camoufoxTs));
   ok('F3 AutoChat 打开岗位：viewChannelFor 分流（stealth 直连隐身查看）', /viewChannelFor\(cfg\) === 'stealth'/.test(codeOnly(readFileSync(join(root, 'src', 'pages', 'AutoChat.tsx'), 'utf8'))) && /camoufoxView\(url, String\(p\.job\?\.platform \|\| 'boss'\)/.test(readFileSync(join(root, 'src', 'pages', 'AutoChat.tsx'), 'utf8')));
-  ok('F4 非 BOSS already 短路 → opened（先于成功分支，不占配额）', /pf !== 'boss' && \/-already\$\/\.test\(String\(result\.method \|\| ''\)\)/.test(wb) && wb.indexOf("-already$/.test(String(result.method") < wb.indexOf('if (result.ok && result.sent)'));
+  ok('F4 非 BOSS already 不计本次成功，不移交 opened 队列', resolveFirstContactResult({ ok: true, sent: true, method: 'liepin-already' }, 'liepin').kind === 'already_contacted');
   // ===== F6 批量沟通入口（2026-12-09 S13）：零已批准但有待确认时不再死禁用 =====
   const acFull = readFileSync(join(root, 'src', 'pages', 'AutoChat.tsx'), 'utf8');
   ok('F6 按钮判据：已批准与可批准待确认双空才禁用', acFull.includes('disabled={queueCount === 0 && approvableCount === 0}'));
@@ -169,9 +169,9 @@ try {
   const acStoreFull = readFileSync(join(root, 'src', 'store', 'useAutoChatStore.ts'), 'utf8');
   ok('H1 hrAutoReply 配置字段（types）+ 默认 true（defaults，保现状）', typesSrc.includes('hrAutoReply?: boolean') && defaultsSrc.includes('hrAutoReply: true'));
   // H2 行为验收移 scheduled-chat-regression E7/E8（转人工收口/发送边界）；此处只守接线
-  ok('H2 chatJob 门控：关闭态 needsReply 转人工收口（skipped + 提醒，不补发招呼语）',
+  ok('H2 chatJob 门控：关闭态 needsReply 转人工，不补发招呼语（行为见 scheduled-chat/watchlist）',
     /result\.needsReply && useSettingsStore\.getState\(\)\.config\.hrAutoReply === false/.test(acStoreFull)
-      && /status: 'skipped'[\s\S]{0,200}不自动跟聊/.test(acStoreFull));
+      && acStoreFull.includes('HR 已回复：按设置不自动跟聊，请在会话中手动处理'));
   ok('H3 跟聊监听启动门控（关闭态拒绝；store 层覆盖 UI 外入口）',
     acFull.includes('要恢复请先打开右侧「HR 回复自动跟聊」开关')
       && /setWatch: \(on\) => \{[\s\S]{0,700}hrAutoReply === false/.test(acStoreFull));

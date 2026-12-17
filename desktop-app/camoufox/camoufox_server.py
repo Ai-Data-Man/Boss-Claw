@@ -658,6 +658,12 @@ MODAL_CONFIRM_RE = re.compile(
 )
 # 招呼语最小长度（对齐 job-claw-main sendGreeting：< 8 字直接拒绝发送）
 GREETING_MIN_LEN = 8
+# 平台系统/提示类消息（打招呼确认、等待回复、简历被查看、竞争者 PK 等）：不算真实消息。
+# 只用平台通知特有短语，避免误杀真人 HR 消息（如 HR 自己说「很多人投递」不算系统）。
+SYS_NOTICE_RE = re.compile(
+    r'已向(TA|.{1,6})打了招呼|等待对方回复|请耐心等待|BOSS推荐|简历已被查看|系统消息|非常抱歉|未读|'
+    r'你与该职位竞争者|竞争者PK|超过竞争者|查看详细分析'
+)
 # 外部网申岗位检测（对齐 job-claw-main externalApplicationInfo：识别网申按钮，这类岗位跳过，不能自动沟通）
 EXTERNAL_APPLY_RE = re.compile(
     r'立即\s*网申|去\s*网申|前往\s*网申|立即\s*申请|去\s*申请|申请\s*职位|立即\s*投递|投递\s*简历|前往\s*申请'
@@ -773,11 +779,16 @@ def _risk_text_hit(page) -> str:
         return ''
 
 
+# 首次沟通弹窗（.startchat-content）只有 editor + 发送按钮，没有消息列表/头部；
+# 它仍是「当前岗位立即沟通入口」打开的明确会话形态，允许作为变换后的聊天面板，
+# 但要求页面只有唯一可见弹窗、唯一编辑器，身份只从限定格式的标题解析。
 # One DOM context shared by input selection and identity reads. Geometry is only
 # a visibility check, never evidence that a generic input is a chat editor.
 _CHAT_CONTEXT_SCRIPT = r"""
 ({mark = false, requireMarked = false} = {}) => {
   const inputMark = 'data-bossclaw-chat-input', panelMark = 'data-bossclaw-chat-panel';
+  const dialogSel = '.startchat-content,[class*="startchat-content"],[class*="startchatContent"],' +
+    '[class*="startchat-dialog"],[class*="startchatDialog"]';
   if (mark) {
     for (const el of document.querySelectorAll('[' + inputMark + '],[' + panelMark + ']')) {
       el.removeAttribute(inputMark);
@@ -807,13 +818,28 @@ _CHAT_CONTEXT_SCRIPT = r"""
     '[class*="chat-window"],[class*="chatWindow"],[class*="geek-chat"]';
   const useful = (root, selector) => [root, ...root.querySelectorAll(selector)]
     .some(el => el.matches(selector) && visible(el) && !el.closest(excluded));
+  // 首次沟通弹窗（真机 + fixture：.startchat-content 只有标题/编辑器/发送，没有头部与消息列表）。
+  // 只认「页面唯一顶层可见弹窗」，嵌套/并列多弹窗继续拒绝；身份只从限定标题格式解析。
+  const topDialogs = Array.from(document.querySelectorAll(dialogSel)).filter(el => {
+    if (!visible(el) || el.closest(excluded)) return false;
+    for (let p = el.parentElement; p; p = p.parentElement) if (p.matches(dialogSel)) return false;
+    return true;
+  });
+  const dialogFor = input => {
+    if (topDialogs.length !== 1) return null;
+    const dialog = topDialogs[0];
+    if (!dialog.contains(input)) return null;
+    // 唯一编辑器：弹窗内并列多个候选（即使分数不同）也不是可确信的单一下发目标。
+    const editors = Array.from(dialog.querySelectorAll(selector)).filter(el => visible(el) && !el.closest(excluded));
+    return editors.length === 1 && editors[0] === input ? dialog : null;
+  };
   const panelFor = input => {
     for (let root = input.parentElement; root && !root.matches('body,html'); root = root.parentElement) {
       if (root.closest(excluded)) return null;
       const hasHeader = useful(root, headers), hasMessages = useful(root, messages);
       if ((hasHeader && hasMessages) || (root.matches(chatPanel) && (hasHeader || hasMessages))) return root;
     }
-    return null;
+    return dialogFor(input);
   };
   const candidates = [];
   const selector = 'input,textarea,[contenteditable],[role="textbox"],' +
@@ -846,6 +872,17 @@ _CHAT_CONTEXT_SCRIPT = r"""
   if (mark) {
     input.setAttribute(inputMark, '1');
     panel.setAttribute(panelMark, '1');
+  }
+  // 弹窗形态：唯一标题「与 <HR> 沟通」。这是它唯一的身份证据来源；解析不出**不**降级放行
+  // （整页正文/expected 回填都不算证据）——身份不可比时直接拒绝该输入框，交上层 failed。
+  const isDialog = panel.matches(dialogSel);
+  if (isDialog) {
+    const titles = Array.from(panel.querySelectorAll('.startchat-title,[class*="startchat-title"],[class*="startchatTitle"]'))
+      .filter(el => visible(el));
+    const values = new Set(titles.map(el => (el.textContent || '').trim()).filter(Boolean));
+    const m = values.size === 1 ? /^与\s*(.+?)\s*(?:沟通|聊天|打招呼)?\s*$/.exec([...values][0]) : null;
+    if (!m || !m[1].trim()) return {found: false};
+    return {found: true, dialog: true, recruiter: m[1].trim(), company: ''};
   }
   const identityHeaders = Array.from(panel.querySelectorAll(headers))
     .filter(el => visible(el) && !el.closest(excluded));
@@ -1022,6 +1059,26 @@ def _outgoing_message_fingerprints(page) -> set:
         return set()
 
 
+def _fp_body(fp: str) -> str:
+    """气泡指纹 = class|text|left|top；text 本身可能含 `|`，故从右侧取最后两段后的剩余部分。"""
+    parts = str(fp or '').split('|')
+    body = '|'.join(parts[1:-2]) if len(parts) >= 4 else str(fp or '')
+    return ' '.join(body.split())
+
+
+def _match_new_bubble(now: set, before: set, needle: str) -> list:
+    """本次新增、且正文与 needle **全文相等**的己方气泡指纹。
+
+    两处保守：不做子串/前缀放宽（历史里「包含招呼语的长文本」不算）；
+    历史快照里已有同正文气泡时，位置变化会伪造「新指纹」，故一律返回空（交人工核对）。
+    """
+    if not needle:
+        return []
+    if any(_fp_body(fp) == needle for fp in before):
+        return []
+    return sorted(fp for fp in now if fp not in before and _fp_body(fp) == needle)
+
+
 def _greeting_new_fps(page, greeting: str, before: set, timeout_ms: int = 30000) -> bool:
     """稳定气泡确认（对齐 job-claw-main waitForStableOutgoingGreeting）：
     在 `before` 快照之后出现「完整招呼语」对应的自己气泡，并**连续 3 次稳定指纹**才判定成功。
@@ -1034,20 +1091,8 @@ def _greeting_new_fps(page, greeting: str, before: set, timeout_ms: int = 30000)
     stable = 0
     last = ''
     while time.time() < deadline:
-        now = _outgoing_message_fingerprints(page)
-        matched = []
-        for fp in now:
-            if fp in before:
-                continue
-            # 完整招呼语匹配（对齐 greetingMessageNodes：须匹配全文，而非公共前缀）。
-            # fp = class|text|left|top，text 可能含 `|`，故从右侧取最后两段（left/top）。
-            parts = fp.split('|')
-            body = '|'.join(parts[1:-2]) if len(parts) >= 4 else fp
-            body_norm = ' '.join(body.split())
-            if body_norm == needle \
-                    or (needle in body_norm and len(body_norm) <= len(needle) + 32):
-                matched.append(fp)
-        fingerprint = '||'.join(sorted(matched))
+        matched = _match_new_bubble(_outgoing_message_fingerprints(page), before, needle)
+        fingerprint = '||'.join(matched)
         if fingerprint and (time.time() - started >= 2.2):
             stable = stable + 1 if fingerprint == last else 1
             last = fingerprint
@@ -1057,6 +1102,44 @@ def _greeting_new_fps(page, greeting: str, before: set, timeout_ms: int = 30000)
         else:
             stable = 0
             last = ''
+        time.sleep(0.4)
+    return False
+
+
+def _confirm_dialog_greeting(page, text: str, expected: dict | None, timeout_ms: int = 30000) -> bool:
+    """首次沟通弹窗起源的确认：弹窗只被清空/关闭**不算**成功。
+
+    弹窗没有消息列表，唯一可核验证据是「弹窗消失后重新标记的完整会话面板里，
+    目标身份仍匹配且出现正文全文相等的己方气泡」。只清空、只关闭、只跳转 → 不确认。
+    """
+    needle = ' '.join(str(text or '').replace('\u200b', '').replace('\ufeff', '').split())
+    if not needle:
+        return False
+    started = time.time()
+    deadline = started + timeout_ms / 1000.0
+    stable = 0
+    seen = ''
+    while time.time() < deadline:
+        if _risk_text_hit(page):
+            return False
+        # 自己重新标记：弹窗被替换后旧标记失效，不重新标记读不到任何气泡。
+        if _find_chat_input(page) is not None and _chat_form(page) != 'dialog':
+            identity = _chat_header_identity(page, require_marked=True)
+            if _chat_target_error(expected, identity, page_url=page.url) is None:
+                # 全新会话里除平台通知外只应是这一句；历史已有同句（重进/重放）就不算本次新增。
+                bodies = sorted({_fp_body(fp) for fp in _outgoing_message_fingerprints(page)})
+                real = [b for b in bodies if not SYS_NOTICE_RE.search(b)]
+                fingerprint = '||'.join(bodies)
+                if real == [needle] and (time.time() - started >= 2.2):
+                    stable = stable + 1 if fingerprint == seen else 1
+                    seen = fingerprint
+                    if stable >= 3:
+                        log('✅', '弹窗已转完整会话，本次新增己方气泡确认（唯一且全文相等）')
+                        return True
+                    time.sleep(0.4)
+                    continue
+        stable = 0
+        seen = ''
         time.sleep(0.4)
     return False
 
@@ -1210,10 +1293,9 @@ def _resolve_target_conflict(expected: dict, actual: dict) -> bool:
 def _chat_target_error(expected: dict | None, actual: dict, page_url: str = '') -> dict | None:
     """Fail closed when no complete identity field can verify the target.
 
-    两种放宽（红线内）：
-      · job_detail 弹窗形态（页面仍在岗位详情页，面板由「该岗位立即沟通」打开——
-        入口本身就是强身份证据）且 expected 双字段全空 → 放行；
-      · actual 截断（面板宽度不够显示全名）→ 前缀 ≥2 字且 expected 以其开头即匹配。
+    唯一放宽：actual 截断（面板宽度不够显示全名）→ 前缀 ≥2 字且 expected 以其开头即匹配。
+    expected 全空 = 没有可比身份 = 依然 fail closed（不能因为「在岗位详情页」就免核验：
+    岗位页上同时存在推荐/其他会话入口，放行会把首招发给没核对过的人）。
     602 冲突口径不变（只认两个完整值明确不等）。500 返回体带 identityProbe 诊断
     （读到什么/页面形态/期望值），渲染层写入岗位 error 供用户自查。"""
     expected = expected or {}
@@ -1227,12 +1309,6 @@ def _chat_target_error(expected: dict | None, actual: dict, page_url: str = '') 
             matched = True
             break
     if matched:
-        return None
-    exp_name = _comparable_identity(expected.get('recruiterName'))
-    exp_company = _comparable_identity(expected.get('company'))
-    on_job_detail = 'job_detail' in str(page_url or '')
-    if on_job_detail and not exp_name and not exp_company:
-        log('ℹ️', '岗位详情页弹窗沟通且无期望身份：按岗位入口证据放行（面板身份读不到不影响）')
         return None
     probe = {
         "recruiter": str(actual.get('recruiter') or ''),
@@ -1250,19 +1326,31 @@ def _read_hr_friend_context(page) -> dict:
     """读取 HR 发来的消息与完整对话历史（对齐 AI-BossJob getLastFriendMessageText / hasHRResponded）。
 
     返回：
+      - readable：本次是否**真的读到了**消息列表。False = 读不到（无编辑器/无列表/异常），
+        与「读到列表但内容为空」严格区分 —— 首次沟通入口不得把读取失败当成空会话重打招呼。
+      - form：'panel'（完整会话）/ 'dialog'（首次沟通弹窗，天然无历史）/ 'none'
       - count：**真实（非系统）** HR 消息条数——只有平台通知的会话必须为 0，
         否则会被误判「已建立会话」走 701 跳过打招呼直接关窗
+      - self_count：真实（非系统）己方消息条数（判断「已联系过、不许重复首招」）
       - last：最新一条**非系统提示**的 HR 消息文本（无则 ''）
       - history：双方最近消息（按时序，早→晚），元素 {fromHr, text, sys}，用于多轮 AI 跟聊
       - needs_reply：最后一条「非系统」消息是 HR 发的（= 在等我回复，对齐 ghost-job 的 unanswered()）
     无 HR 真实消息返回 {count:0, last:'', history:[], needs_reply:False}。"""
+    # 先让 _find_chat_input 打标记，再读形态：面板标记是 _chat_form 的唯一依据。
     if _find_chat_input(page) is None:
-        return {"count": 0, "last": "", "history": [], "needs_reply": False}
+        return {"readable": False, "form": 'none',
+                "count": 0, "self_count": 0, "last": "", "history": [], "needs_reply": False}
+    form = _chat_form(page)
+    # 首次沟通弹窗是**明确的已知新会话**（由当前岗位详情页「立即沟通」入口打开，见 _enter_chat），
+    # 它的「没有消息列表」是结构事实，不是读取失败 —— 但也不能当成「有历史」的证据。
+    if form == 'dialog':
+        return {"readable": True, "form": 'dialog', "new_conversation": True,
+                "count": 0, "self_count": 0, "last": "", "history": [], "needs_reply": False}
     try:
         r = page.evaluate("""() => {
             const panel = document.querySelector('[data-bossclaw-chat-panel="1"]');
             const c = panel && panel.querySelector('.chat-message .im-list, [class*="chat-message"] [class*="im-list"]');
-            if (!c) return { count: 0, last: '', history: [] };
+            if (!c) return null;
             const items = Array.from(c.querySelectorAll('li.message-item, li[class*="message-item"]'))
                 .filter(el => el.getBoundingClientRect().width > 0);
             const clean = (s) => (s || '').replace(/[\\u200b-\\u200d\\ufeff\\u2060]/g, ' ').trim().replace(/\\s+/g, ' ').slice(0, 800);
@@ -1270,9 +1358,11 @@ def _read_hr_friend_context(page) -> dict:
             // 实证补「竞争者 PK」通知（三岗位全被它劫持：被当 HR 真实消息 → needs_reply=true →
             // 首次打招呼被分流成「跟聊回复」→ 等外部 Agent → 什么都不发）。
             // 只用平台通知特有短语，避免误杀真人 HR 消息（如 HR 自己说「很多人投递」不算系统）。
+            // 与模块级 SYS_NOTICE_RE 同源（JS 字面量无法引用 Python 常量，改一处须同步另一处）。
             const sysRe = /已向(TA|.{1,6})打了招呼|等待对方回复|请耐心等待|BOSS推荐|简历已被查看|系统消息|非常抱歉|未读|你与该职位竞争者|竞争者PK|超过竞争者|查看详细分析/;
             const history = [];
             let friendCount = 0;
+            let selfCount = 0;
             let last = '';
             for (const el of items) {
                 const cls = el.className || '';
@@ -1291,9 +1381,13 @@ def _read_hr_friend_context(page) -> dict:
                     friendCount += 1;
                     last = s;
                 }
+                if (fromMe && !sys) selfCount += 1;
             }
-            return { count: friendCount, last: last, history: history.slice(-30) };
-        }""") or {}
+            return { count: friendCount, self_count: selfCount, last: last, history: history.slice(-30) };
+        }""")
+        if not isinstance(r, dict):
+            return {"readable": False, "form": "panel", "count": 0, "self_count": 0,
+                    "last": "", "history": [], "needs_reply": False}
         hist = r.get('history') or []
         # needs_reply：从末尾往前跳过系统提示，最后一条真实消息是谁发的（对齐 ghost-job unanswered()）
         needs = False
@@ -1303,13 +1397,17 @@ def _read_hr_friend_context(page) -> dict:
             needs = bool(m.get('fromHr'))
             break
         return {
+            'readable': True,
+            'form': form,
             'count': int(r.get('count') or 0),
+            'self_count': int(r.get('self_count') or 0),
             'last': str(r.get('last') or ''),
             'history': hist,
             'needs_reply': needs,
         }
     except Exception:
-        return {'count': 0, 'last': '', 'history': [], 'needs_reply': False}
+        return {'readable': False, 'form': 'panel', 'count': 0, 'self_count': 0,
+                'last': '', 'history': [], 'needs_reply': False}
 
 
 def _chat_button_link(page) -> str:
@@ -1331,6 +1429,39 @@ def _chat_button_link(page) -> str:
         return ''
 
 
+def _is_chat_url(href: str) -> bool:
+    """明确的 BOSS 聊天页 URL（域名交接/新标签识别用，不认岗位页、搜索页、其他会话页）。
+
+    真机两种形态：`app.zhipin.com/web/geek/chat`（路径）与 `.../#/geek/chat`（hash）。
+    旧正则要求 host 后紧跟 `//`，两者都不匹配 → 交接永不触发。
+    """
+    try:
+        u = urlparse(str(href or ''))
+    except Exception:
+        return False
+    if u.scheme not in ('http', 'https'):
+        return False
+    if (u.hostname or '').lower() not in ('app.zhipin.com', 'www.zhipin.com', 'zhipin.com'):
+        return False
+    path = (u.path or '').rstrip('/')
+    frag = (u.fragment or '').strip('/')
+    return path.endswith('/web/geek/chat') or frag == 'geek/chat' or frag.startswith('geek/chat/')
+
+
+def _chat_form(page) -> str:
+    """当前已验证聊天面板形态：'panel'（有头部+消息列表）/ 'dialog'（首次沟通弹窗）/ 'none'。"""
+    try:
+        return str(page.evaluate("""() => {
+            const panel = document.querySelector('[data-bossclaw-chat-panel="1"]');
+            if (!panel) return 'none';
+            const dialog = '.startchat-content,[class*="startchat-content"],[class*="startchatContent"],' +
+                '[class*="startchat-dialog"],[class*="startchatDialog"]';
+            return panel.matches(dialog) ? 'dialog' : 'panel';
+        }""") or 'none')
+    except Exception:
+        return 'none'
+
+
 def _enter_chat(page, timeout: int = 28):
     """健壮进入沟通页面（对齐 job-claw-main enterChat / waitForChatReady）：
     1) 轮询聊天输入框；2) 自动点掉「已开始沟通」弹窗；3) 未就绪则真实点击/重点「立即沟通·继续沟通」；
@@ -1342,6 +1473,7 @@ def _enter_chat(page, timeout: int = 28):
     last_click_at = 0
     clicks = 0
     no_btn = 0
+    first_dialog_opened = False
     while time.time() < deadline:
         # 1) 输入框已就绪 → 命中
         for p in _all_pages(page):
@@ -1350,7 +1482,10 @@ def _enter_chat(page, timeout: int = 28):
                     continue
                 try:
                     if p.opener() not in chat_pages:
-                        continue
+                        # rel=noopener 的新标签 opener() 为 None；只有 URL 是明确的 BOSS
+                        # 聊天页、且本页上出现过沟通按钮（下面已点击）才认，不借旧标签。
+                        if clicks == 0 or not _is_chat_url(p.url):
+                            continue
                 except Exception:
                     continue
                 chat_pages.add(p)
@@ -1363,6 +1498,8 @@ def _enter_chat(page, timeout: int = 28):
                 pass
             inp = _find_chat_input(p)
             if inp is not None:
+                if _chat_form(p) == 'dialog' and (p is not page or not first_dialog_opened):
+                    return None, {'code': 500, 'message': '无法核实首次沟通弹窗来自当前岗位入口，已停止发送'}
                 return p, inp
         # 2) 外部网申岗位 → 跳过
         if _external_apply_hit(page):
@@ -1377,7 +1514,7 @@ def _enter_chat(page, timeout: int = 28):
             no_btn = 0
             href = _chat_button_link(page)
             # app.zhipin.com 域名交接：同标签导航（对齐 enterChat 移除 target=_blank 后 location.href）
-            if href and re.search(r'//app\.zhipin\.com/(?:%23/)?/(?:web/)?geek/chat', href):
+            if _is_chat_url(href) and re.search(r'app\.zhipin\.com', href):
                 try:
                     page.goto(href, wait_until="domcontentloaded", timeout=20000)
                     human_sleep(2.6, 0.3, 1.5)
@@ -1395,6 +1532,8 @@ def _enter_chat(page, timeout: int = 28):
                     except Exception:
                         pass
                 if clicked:
+                    if re.fullmatch(r'立即\s*沟通|打个\s*招呼|打\s*招呼|开始\s*沟通', state):
+                        first_dialog_opened = True
                     log('🖱️', f'已真实点击「{state}」，等待沟通窗口…')
                     # 点击后随机等待弹窗/聊天窗口出现
                     human_sleep(1.1, 0.35, 0.5)
@@ -1579,37 +1718,44 @@ def _upload_resume_images(page, resume_images: list, expected: dict | None = Non
         return {"ok": False, "error": str(e)}
 
 
-def _send_chat_text(target_page, text: str, expected: dict | None = None) -> dict:
+def _send_chat_text(target_page, text: str, expected: dict | None = None,
+                    attempt_state: dict | None = None) -> dict:
     """在「当前已打开的聊天窗口」里真实输入并发送文本，确认我方气泡后返回结果。
 
     发送前快照 → 类人逐字输入（空则 execCommand 兜底）→ 点发送/回车 → 稳定指纹 ×3 完整文本确认。
     发送失败或未确认一律不计成功（AGENTS.md 2.1 安全不变量）。首次招呼语与 AI 跟聊回复共用。
-    返回 {ok:True, sentVia} 或 {ok:False, code, message}。
+
+    `attempted` 表示「已对真实发送控件/回车做过一次投递动作」。调用方据此区分：
+    未尝试即失败 = 可安全重试；已尝试但未拿到气泡证据 = needs_review（不可自动重发）。
+    返回 {ok:True, sentVia} 或 {ok:False, code, message, attempted, needsReview?}。
     """
     risk = _risk_text_hit(target_page)
     if risk:
-        return {"ok": False, "code": 35, "message": "检测到安全验证/访问受限，已暂停发送"}
+        return {"ok": False, "code": 35, "message": "检测到安全验证/访问受限，已暂停发送", "attempted": False}
     # 输入框就绪（常驻会话页切换会话后输入框可能重建）
     input_el = _find_chat_input(target_page)
     if input_el is None:
-        return {"ok": False, "code": 500, "message": "未找到聊天输入框"}
+        return {"ok": False, "code": 500, "message": "未找到聊天输入框", "attempted": False}
     identity = _chat_header_identity(target_page, require_marked=True)
-    target_error = _chat_target_error(expected or {
-        "recruiterName": identity.get('recruiter'), "company": identity.get('company')}, identity)
+    # 只用调用方给的 expected（空 expected = 无可比身份 = fail closed）；
+    # 不再用页面实际身份回填 expected —— 那会把「没核对过」变成「自己跟自己相等」。
+    target_error = _chat_target_error(expected, identity, page_url=target_page.url)
     if target_error:
-        return target_error
+        return {**target_error, "attempted": False}
+    # 弹窗形态没有消息列表，指纹快照为空集；确认口径改由 _confirm_dialog_greeting 收口。
+    form = _chat_form(target_page)
     before_fps = _outgoing_message_fingerprints(target_page)
     try:
         input_el.click()
         # 点击后短暂停顿，模拟真人移动鼠标/停留
         human_sleep(0.4, 0.5)
-        target_error = _chat_target_error(expected or {
-            "recruiterName": identity.get('recruiter'), "company": identity.get('company')},
-            _chat_header_identity(target_page, require_marked=True))
+        target_error = _chat_target_error(expected,
+                                          _chat_header_identity(target_page, require_marked=True),
+                                          page_url=target_page.url)
         if target_error:
-            return target_error
+            return {**target_error, "attempted": False}
         if _risk_text_hit(target_page):
-            return {"ok": False, "code": 35, "message": "检测到安全验证/访问受限，已暂停发送"}
+            return {"ok": False, "code": 35, "message": "检测到安全验证/访问受限，已暂停发送", "attempted": False}
         target_page.keyboard.press('ControlOrMeta+a')
         target_page.keyboard.press('Delete')
         # 逐字随机打字节奏（接近真人，替代固定 delay=25）
@@ -1622,12 +1768,12 @@ def _send_chat_text(target_page, text: str, expected: dict | None = None) -> dic
             human_sleep(0.4, 0.5)
         log('⌨️', '沟通文本已真实输入')
     except Exception as e:
-        return {"ok": False, "code": 500, "message": f"输入沟通文本失败：{e}"}
+        return {"ok": False, "code": 500, "message": f"输入沟通文本失败：{e}", "attempted": False}
 
     def before_send_error():
-        target_error = _chat_target_error(expected or {
-            "recruiterName": identity.get('recruiter'), "company": identity.get('company')},
-            _chat_header_identity(target_page, require_marked=True))
+        target_error = _chat_target_error(expected,
+                                          _chat_header_identity(target_page, require_marked=True),
+                                          page_url=target_page.url)
         if target_error:
             return target_error
         if _risk_text_hit(target_page):
@@ -1636,50 +1782,149 @@ def _send_chat_text(target_page, text: str, expected: dict | None = None) -> dic
             return {"ok": False, "code": 500, "message": "聊天输入内容未完整匹配，已暂停发送"}
         return None
 
+    # 真机事故口径：点击发送控件一次后若报错，绝不自动补按 Enter ——
+    # 第一次点击可能已经投递成功，补发会把同一句招呼语发两遍。
     sent_via = 'enter'
+    attempted = False
     send_btn, send_kind = _find_send_button(target_page)
     if send_btn is not None:
         # 发送前随机停顿，模拟真人看完输入内容后点击
         human_sleep(0.5, 0.5, 0.2)
         error = before_send_error()
         if error:
-            return error
+            return {**error, "attempted": False}
+        attempted = True
+        if attempt_state is not None:
+            attempt_state['attempted'] = True
         try:
             send_btn.click()
             sent_via = send_kind or 'button'
             log('🖱️', f'已点击发送按钮（{sent_via}）')
-        except Exception:
-            error = before_send_error()
-            if error:
-                return error
-            try:
-                input_el.click()
-                target_page.keyboard.press('Enter')
-                sent_via = 'enter'
-                log('⌨️', '发送按钮点击失败，已回车发送')
-            except Exception:
-                pass
+        except Exception as e:
+            return {"ok": False, "code": 500, "message": f"发送按钮点击异常（未重试，需人工核对）：{e}",
+                    "attempted": True, "needsReview": True}
     else:
         error = before_send_error()
         if error:
-            return error
+            return {**error, "attempted": False}
+        attempted = True
+        if attempt_state is not None:
+            attempt_state['attempted'] = True
         try:
             input_el.click()
             target_page.keyboard.press('Enter')
             log('⌨️', '已回车发送')
-        except Exception:
-            pass
+        except Exception as e:
+            return {"ok": False, "code": 500, "message": f"回车发送异常（未重试，需人工核对）：{e}",
+                    "attempted": True, "needsReview": True}
     # 发送后随机停留，等气泡出现主体再确认（对齐 waitForStableOutgoingGreeting 的稳定期）
     human_sleep(1.8, 0.4, 0.8)
 
-    confirmed = _confirm_message(target_page, text, before_fps)
+    try:
+        if form == 'dialog':
+            confirmed = _confirm_dialog_greeting(target_page, text, expected)
+        else:
+            confirmed = _confirm_message(target_page, text, before_fps)
+            if not confirmed:
+                human_sleep(2.6, 0.3, 1.5)
+                confirmed = _confirm_message(target_page, text, before_fps)
+    except Exception as exc:
+        return {'ok': False, 'code': 501, 'message': f'发送后确认异常，请人工核对：{exc}',
+                'attempted': True, 'needsReview': True, 'reviewReason': 'no_bubble'}
     if not confirmed:
-        human_sleep(2.6, 0.3, 1.5)
-        confirmed = _confirm_message(target_page, text, before_fps)
-    if not confirmed:
-        return {"ok": False, "code": 501, "message": "未能确认文字气泡已发送，请人工核对"}
+        return {"ok": False, "code": 501, "message": "未能确认文字气泡已发送，请人工核对",
+                "attempted": True, "needsReview": True, "reviewReason": "no_bubble"}
+    if _risk_text_hit(target_page):
+        return {'ok': False, 'code': 35, 'message': '发送后遇到安全验证，请人工核对',
+                'attempted': True, 'needsReview': True, 'reviewReason': 'no_bubble'}
+    if _find_chat_input(target_page) is None or _chat_target_error(
+            expected, _chat_header_identity(target_page, require_marked=True), page_url=target_page.url):
+        return {'ok': False, 'code': 501, 'message': '发送后会话身份无法核实，请人工核对',
+                'attempted': True, 'needsReview': True, 'reviewReason': 'identity_mismatch'}
+    if _input_text(target_page).strip():
+        return {'ok': False, 'code': 501, 'message': '发送后编辑框未清空，请人工核对',
+                'attempted': True, 'needsReview': True, 'reviewReason': 'editor_not_cleared'}
+    if attempt_state is not None:
+        attempt_state['textConfirmed'] = True
     log('✅', f'文字气泡确认（发送方式：{sent_via}）')
-    return {"ok": True, "sentVia": sent_via}
+    return {"ok": True, "sentVia": sent_via, "attempted": True}
+
+
+def _first_contact_decision(hr_ctx: dict) -> dict | None:
+    """首次招呼前置判定。None = 允许发送；否则返回终止结果（**绝不**发送）。
+
+    口径（AGENTS 2.1 + 本任务约定）：
+      · 历史读失败 / 面板读不出 → failed（未尝试发送，retryable=False，绝不当作空会话重打招呼）；
+      · 最后一条真实 HR 消息待回复 → manual_reply（不发首招、不调 AI）——**优先于**己方历史，
+        否则「我方打过招呼、HR 又追问」会被 already_contacted 遮盖成静默跳过；
+      · 只存在真实己方消息（HR 未回）→ already_contacted（不得重复首招）；
+      · 有 HR 真实消息但无法判定待回复 → 保守 manual_reply；
+      · 只有系统通知 / 完全空会话 → 允许发送。
+    """
+    if not hr_ctx.get('readable'):
+        return {"ok": False, "code": 500, "sent": False, "outcome": "failed", "retryable": False,
+                "message": "未能读取该会话历史，已暂停（不按空会话重打招呼），请人工核对"}
+    if hr_ctx.get('needs_reply'):
+        return {"ok": False, "code": 700, "sent": False, "outcome": "manual_reply",
+                "needsReply": True, "hasHrMessage": True, "retryable": False,
+                "hrLastMessage": str(hr_ctx.get('last') or ''),
+                "message": "HR 已发来消息，需人工回复，不发送首次招呼"}
+    if int(hr_ctx.get('self_count') or 0) > 0:
+        return {"ok": False, "code": 701, "sent": False, "outcome": "already_contacted",
+                "alreadyChatted": True, "retryable": False,
+                "message": "已与该 HR 有过我方消息，跳过重复首次招呼"}
+    if int(hr_ctx.get('count') or 0) > 0:
+        return {"ok": False, "code": 700, "sent": False, "outcome": "manual_reply",
+                "needsReply": True, "hasHrMessage": True, "retryable": False,
+                "hrLastMessage": str(hr_ctx.get('last') or ''),
+                "message": "HR 已发来消息，需人工回复，不发送首次招呼"}
+    return None
+
+
+def _first_contact_attachments(target_page, expected: dict | None, send_resume_image: bool,
+                               send_online_resume: bool, resume_images: list | None,
+                               attachment_delay_seconds: float) -> list:
+    """文字已确认后的附件阶段：只产出可见告警，绝不回滚/重发已确认的文字。"""
+    warnings = []
+    want_images = bool(send_resume_image and resume_images)
+    if send_resume_image and not resume_images:
+        warnings.append('已启用图片简历，但没有可发送的图片')
+    if not (send_online_resume or want_images):
+        return warnings
+    if _risk_text_hit(target_page):
+        return warnings + ['检测到安全验证，已停止附件发送']
+    # 延迟 0 就是 0（不能用 or 吞掉，否则用户设「不等待」仍会停 4 秒）。
+    delay = float(attachment_delay_seconds or 0)
+    if delay > 0:
+        human_sleep(delay, 0.35, delay * 0.3)
+    if _find_chat_input(target_page) is None:
+        return ["聊天面板已变化，未发送附件"]
+    attachment_error = _chat_target_error(expected, _chat_header_identity(target_page, require_marked=True),
+                                          page_url=target_page.url)
+    if attachment_error:
+        return [str(attachment_error.get('message') or '附件目标无法核验，未发送附件')]
+    if send_online_resume:
+        online_sent = False
+        try:
+            if _open_resume_entry(target_page):
+                human_sleep(0.9, 0.4, 0.4)
+                if _click_select_dialog_option(target_page, '发送在线简历', expected):
+                    human_sleep(2.2, 0.3, 1.2)
+                    online_sent = True
+        except Exception as e:
+            log('⚠️', f'发送在线简历失败：{e}')
+        if not online_sent:
+            warnings.append("在线简历未发送成功")
+    if _risk_text_hit(target_page):
+        return warnings + ['检测到安全验证，已停止后续附件发送']
+    if want_images:
+        try:
+            res = _upload_resume_images(target_page, resume_images, expected) or {}
+            if not res.get('ok'):
+                warnings.append(f"图片简历未发送成功：{res.get('error') or '未知原因'}")
+        except Exception as e:
+            warnings.append(f"图片简历未发送成功：{e}")
+    return warnings
 
 
 def chat_greeting(job_id: str, greeting: str, os_name: str | None = None,
@@ -1687,10 +1932,89 @@ def chat_greeting(job_id: str, greeting: str, os_name: str | None = None,
                   expected: dict | None = None, resume_images: list | None = None,
                   mode: str = 'auto', reply_text: str | None = None,
                   attachment_delay_seconds: float = 4.0) -> dict:
-    # mode: 'auto' 首次打招呼投递（若 HR 已发来消息则转「AI 跟聊」返回 700）；
-    #       'reply' 发送渲染层生成的 AI 回复文本（对齐 AI-BossJob aiReply 链路）；
-    #       'check' 只读巡检：打开会话但不发送，仅回传 HR 历史供渲染层生成 AI 跟聊（长驻监听用）。
-    if mode == 'check':
+    """自动沟通（/chat 与常驻 watch 共用）。mode 语义保持不变：
+    'auto' 首次打招呼投递（若 HR 已发来消息则转「AI 跟聊」返回 700）；
+    'reply' 发送渲染层生成的 AI 回复文本；'check' 只读巡检。
+    一键投递（/send）不再走这里，改由 first_contact_greeting 收口。"""
+    return _chat_flow(job_id, greeting, os_name, send_resume_image, send_online_resume, expected,
+                      resume_images, mode, reply_text, attachment_delay_seconds, first_contact=False)
+
+
+def first_contact_greeting(job_id: str, greeting: str, os_name: str | None = None,
+                           expected: dict | None = None, send_resume_image: bool = False,
+                           send_online_resume: bool = False, resume_images: list | None = None,
+                           attachment_delay_seconds: float = 4.0) -> dict:
+    """一键投递的显式 first-contact 操作：只做「打开 → 核验身份 → 判定会话状态 → 发首次招呼」。
+
+    复用 chat 流程的打开/身份/输入/气泡底层，**不进入**自动跟聊循环，不返回 700/701 给
+    跟聊引擎去「继续处理」。结果为结构化 outcome：
+    sent / already_contacted / manual_reply / failed / needs_review / external。
+    """
+    attempt_state = {}
+    try:
+        result = _chat_flow(job_id, greeting, os_name, send_resume_image, send_online_resume, expected,
+                            resume_images, 'auto', None, attachment_delay_seconds,
+                            first_contact=True, attempt_state=attempt_state)
+    except Exception as exc:
+        if attempt_state.get('textConfirmed'):
+            result = {'ok': True, 'sent': True, 'outcome': 'sent', 'textConfirmed': True,
+                      'attachmentWarnings': [f'文字已确认，收尾异常：{exc}']}
+        elif attempt_state.get('attempted'):
+            result = {'ok': False, 'sent': False, 'code': 501, 'outcome': 'needs_review',
+                      'needsReview': True, 'reviewReason': 'no_bubble',
+                      'message': f'发送后异常，请人工核对：{exc}'}
+        else:
+            result = {'ok': False, 'sent': False, 'code': 500, 'outcome': 'failed',
+                      'message': f'发送前准备失败：{exc}', 'retryable': True}
+    return _first_contact_result(result)
+
+
+def _first_contact_result(result: dict) -> dict:
+    """给 first-contact 结果补齐 outcome，保证每个终态都可判定。
+
+    通用字段（ok/sent/code/message）原样保留；只在缺失时补，绝不把未发送说成发送。
+    """
+    out = dict(result or {})
+    if not out.get('outcome'):
+        if out.get('sent') and out.get('textConfirmed'):
+            out['outcome'] = 'sent'
+        elif out.get('external'):
+            out['outcome'] = 'external'
+        elif out.get('needsReview'):
+            out['outcome'] = 'needs_review'
+        else:
+            out['outcome'] = 'failed'
+    if out['outcome'] == 'sent':
+        if not (out.get('sent') is True and out.get('textConfirmed') is True):
+            out.update(outcome='needs_review', ok=False, sent=False, needsReview=True,
+                       reviewReason='no_bubble', retryable=False,
+                       message='发送结果缺少本次文字气泡确认，请人工核对')
+        else:
+            out['ok'] = True
+    # 非发送终态绝不允许「已发送」字样，也绝不允许自动重发。
+    if out['outcome'] in ('already_contacted', 'manual_reply', 'external', 'needs_review'):
+        out['sent'] = False
+        out['ok'] = False
+    if out['outcome'] in ('already_contacted', 'manual_reply', 'external'):
+        out.setdefault('retryable', False)
+    if out['outcome'] == 'needs_review':
+        out['needsReview'] = True
+        out['retryable'] = False
+    if out['outcome'] == 'failed':
+        out.setdefault('retryable', True)
+    return out
+
+
+def _chat_flow(job_id: str, greeting: str, os_name: str | None = None,
+               send_resume_image: bool = False, send_online_resume: bool = False,
+               expected: dict | None = None, resume_images: list | None = None,
+               mode: str = 'auto', reply_text: str | None = None,
+               attachment_delay_seconds: float = 4.0, first_contact: bool = False,
+               attempt_state: dict | None = None) -> dict:
+    if first_contact:
+        send_text = str(greeting or '').strip()
+        scope_label = '首次招呼'
+    elif mode == 'check':
         send_text = ''
         scope_label = 'AI 跟聊巡检'
     elif mode == 'reply':
@@ -1701,11 +2025,14 @@ def chat_greeting(job_id: str, greeting: str, os_name: str | None = None,
         scope_label = '打招呼'
     if mode != 'check':
         if not send_text:
-            return {"ok": False, "code": 400, "message": "沟通文本为空，拒绝发送", "sent": False}
+            return {"ok": False, "code": 400, "message": "沟通文本为空，拒绝发送", "sent": False,
+                    **({"outcome": "failed", "retryable": False} if first_contact else {})}
         if len(send_text) > 800:
-            return {"ok": False, "code": 400, "message": "沟通文本过长（>800 字），拒绝发送", "sent": False}
+            return {"ok": False, "code": 400, "message": "沟通文本过长（>800 字），拒绝发送", "sent": False,
+                    **({"outcome": "failed", "retryable": False} if first_contact else {})}
         if len(send_text) < GREETING_MIN_LEN:
-            return {"ok": False, "code": 400, "message": f"沟通文本过短（<{GREETING_MIN_LEN} 字），拒绝发送", "sent": False}
+            return {"ok": False, "code": 400, "message": f"沟通文本过短（<{GREETING_MIN_LEN} 字），拒绝发送", "sent": False,
+                    **({"outcome": "failed", "retryable": False} if first_contact else {})}
 
     log('💬', f'自动沟通（{scope_label}）→ job={job_id}（{len(send_text)} 字，可见窗口）')
 
@@ -1796,8 +2123,11 @@ def chat_greeting(job_id: str, greeting: str, os_name: str | None = None,
 
         # A panel must supply comparable identity evidence, not a recommendation
         # elsewhere in the document. Missing evidence is not permission to send.
-        target_error = _chat_target_error(expected, _chat_header_identity(target_page, require_marked=True),
-                                          page_url=target_page.url)
+        # header_identity 必须留作变量：下方「会话身份回传」还要用已核验的头部身份构造会话键。
+        # （2026-12-17 事故：合并上游时误取了内联写法、删掉这行赋值，下方仍引用该名 →
+        #   每次沟通都抛 NameError，隐身通道全部投递失败。）
+        header_identity = _chat_header_identity(target_page, require_marked=True)
+        target_error = _chat_target_error(expected, header_identity, page_url=target_page.url)
         if target_error:
             save_cookies(page.context)
             return target_error
@@ -1808,6 +2138,11 @@ def chat_greeting(job_id: str, greeting: str, os_name: str | None = None,
             "conversationName": str(header_identity.get("recruiter") or ""),
             "conversationCompany": str(header_identity.get("company") or ""),
         }
+        # 弹窗形态的身份证据来自限定标题，且它只能由**本页岗位详情**的沟通入口点开
+        # （_enter_chat 不借其他标签页）。回传给渲染层，便于区分「首招弹窗」与完整会话。
+        if _chat_form(target_page) == 'dialog':
+            conv_identity["chatForm"] = "dialog"
+            conv_identity["entryEvidence"] = "job_detail_chat_button"
 
         # Step 5.6: 只读巡检（mode='check'）——不发送任何消息，仅回传 HR 最新消息与完整对话历史，
         # 供渲染层「AI 跟聊监听」生成多轮回复后走 mode='reply' 发送。
@@ -1822,14 +2157,23 @@ def chat_greeting(job_id: str, greeting: str, os_name: str | None = None,
                     **conv_identity,
                     "message": "巡检完成（未发送）"}
 
+        if first_contact:
+            # 一键投递：只判「能否发首招」，绝不把半截流程交给自动沟通。
+            decision = _first_contact_decision(_read_hr_friend_context(target_page))
+            if decision:
+                save_cookies(page.context)
+                return {**decision, **conv_identity}
         # Step 5.7: 判断会话状态（对齐 ghost-job unanswered()）：
         #   - 最后一条真实消息是 HR 发的 → 返回 700，进入「AI 跟聊」回复（不发送打招呼语）；
         #   - 已建立会话但最后一条是我方发的（无需回复）→ 返回 701，跳过重复打招呼；
         #   - 尚无任何会话 → 继续正常发送打招呼语。
         # 注意：不能用「HR 曾发过消息」当回复条件，否则我方已回复过的会话会被重复回复。
-        if mode != 'reply':
+        elif mode != 'reply':
             hr_ctx = _read_hr_friend_context(target_page)
-            if hr_ctx.get('count', 0) > 0:
+            if not hr_ctx.get('readable'):
+                return {'ok': False, 'code': 500, 'sent': False,
+                        'message': '未能读取会话历史，已停止首次招呼，请人工核对'}
+            if hr_ctx.get('count', 0) > 0 or hr_ctx.get('self_count', 0) > 0:
                 if hr_ctx.get('needs_reply') and hr_ctx.get('last'):
                     save_cookies(page.context)
                     return {"ok": False, "code": 700, "needsReply": True, "hasHrMessage": True,
@@ -1844,15 +2188,48 @@ def chat_greeting(job_id: str, greeting: str, os_name: str | None = None,
                         "message": "已与该 HR 建立会话且无需回复，跳过重复打招呼"}
 
         # Step 6-9: 真实输入并发送（发送前快照 → 类人逐字输入 → 发送 → 稳定气泡确认）
-        send_res = _send_chat_text(target_page, send_text, expected)
+        send_res = _send_chat_text(target_page, send_text, expected, attempt_state=attempt_state) if first_contact else _send_chat_text(target_page, send_text, expected)
         if not send_res.get('ok'):
             save_cookies(page.context)
-            return {"ok": False, "code": send_res.get('code', 500),
-                    "message": send_res.get('message', '发送失败'), "sent": False}
+            result = {"ok": False, "code": send_res.get('code', 500),
+                      "message": send_res.get('message', '发送失败'), "sent": False,
+                      "attempted": bool(send_res.get('attempted'))}
+            if first_contact:
+                # 已尝试发送但证据不足：needs_review（不可自动重发）；未尝试：failed（可重试）。
+                if send_res.get('needsReview'):
+                    result.update(outcome="needs_review", needsReview=True, sent=False, retryable=False,
+                                  reviewReason=str(send_res.get('reviewReason') or 'no_bubble'))
+                else:
+                    result.update(outcome="failed", retryable=send_res.get('code') not in (32, 35, 36, 602))
+            elif send_res.get('needsReview'):
+                # /chat 沿用旧 code 语义，只附加供调用方阻止自动重发的字段。
+                result.update(needsReview=True, attempted=True,
+                              reviewReason=str(send_res.get('reviewReason') or 'no_bubble'))
+            return result
         sent_via = send_res.get('sentVia') or 'enter'
 
         # Step 10: 可选 —— 在线简历 / 图片简历（对齐 chat-new v5543 流程：
         # 聊天工具栏「简历」入口 → upload-select-dialog →「上传简历 / 发送在线简历」）。
+        if first_contact:
+            try:
+                warnings = _first_contact_attachments(target_page, expected, send_resume_image,
+                                                      send_online_resume, resume_images,
+                                                      attachment_delay_seconds)
+            except Exception as exc:
+                warnings = [f'文字已确认，附件处理异常：{exc}']
+            out = {"ok": True, "code": 0, "sent": True, "outcome": "sent", "textConfirmed": True,
+                   "method": "browser-chat", "sentVia": sent_via, **conv_identity}
+            if _risk_text_hit(target_page):
+                out['code'] = 35
+                warnings.append('附件阶段检测到安全验证，已停止后续动作')
+            if warnings:
+                out["attachmentWarnings"] = warnings
+            try:
+                save_cookies(page.context)
+            except Exception:
+                pass
+            return out
+
         # 设置约束：附件延迟（attachmentDelaySeconds，秒）作为「文字沟通确认 → 发送简历附件」的
         # 类人等待基准：只有配置值 > 0 才额外等待（base=配置值，保留 ±0.35 抖动、±30% min），
         # 配置为 0 时保持旧行为（不额外等待）；内容上传内部的人类化停顿不受影响。
@@ -2459,7 +2836,26 @@ class CamoufoxHandler(BaseHTTPRequestHandler):
                 if not greeting:
                     return self._send(400, {"ok": False, "error": "缺少 greeting", "code": 400})
                 if platform == 'boss':
-                    result = send_greeting(job_id, greeting, os_name)
+                    expected = {
+                        "recruiterName": str(body.get('recruiterName') or ''),
+                        "company": str(body.get('company') or ''),
+                        "jobTitle": str(body.get('jobTitle') or ''),
+                    }
+                    # 附件延迟：0 是合法值（不额外等待），不能被 `or 4` 吞掉。
+                    try:
+                        raw_delay = body.get('attachmentDelaySeconds')
+                        attachment_delay_seconds = 4.0 if raw_delay is None else max(0.0, float(raw_delay))
+                    except (TypeError, ValueError):
+                        attachment_delay_seconds = 4.0
+                    # 一键投递 = 显式 first-contact：自己完成首次招呼并给出结构化 outcome，
+                    # 不把 700/701 这类半截状态交给自动沟通引擎。
+                    result = first_contact_greeting(
+                        job_id, greeting, os_name, expected=expected,
+                        send_resume_image=bool(body.get('sendResumeImage')),
+                        send_online_resume=bool(body.get('sendOnlineResume')),
+                        resume_images=body.get('resumeImages') or [],
+                        attachment_delay_seconds=attachment_delay_seconds,
+                    )
                 else:
                     job = {
                         "jobId": job_id,
@@ -2483,11 +2879,15 @@ class CamoufoxHandler(BaseHTTPRequestHandler):
                     "jobTitle": str(body.get('jobTitle') or ''),
                 }
                 resume_images = body.get('resumeImages') or []
-                mode = str(body.get('mode') or 'auto')
+                mode = str(body.get('mode') or 'auto').strip() or 'auto'
                 reply_text = str(body.get('replyText') or '')
+                if mode not in ('auto', 'reply', 'check'):
+                    return self._send(400, {"ok": False, "code": 400,
+                                            "error": f"不支持的沟通模式：{mode}"})
                 # 附件延迟（秒，渲染层附件延迟设置透传；非法/缺失回落 4，0=不额外等待）
                 try:
-                    attachment_delay_seconds = float(body.get('attachmentDelaySeconds') or 4)
+                    raw_delay = body.get('attachmentDelaySeconds')
+                    attachment_delay_seconds = 4.0 if raw_delay is None else max(0.0, float(raw_delay))
                 except (TypeError, ValueError):
                     attachment_delay_seconds = 4.0
                 if not job_id:

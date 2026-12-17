@@ -64,6 +64,7 @@ document.querySelector('#send-message').onclick = () => {
     li.innerHTML = '<div class="text"><span></span></div>';
     li.querySelector('span').textContent = mode === 'partial' ? text.slice(0, -5) : text;
     document.querySelector('.im-list').appendChild(li);
+    document.querySelector('#chat-input').value = '';
   }
 };
 document.querySelector('#send-resume').onclick = () => document.body.dataset.attachmentCount = String(Number(document.body.dataset.attachmentCount) + 1);
@@ -230,6 +231,18 @@ class ChatContextRegression(unittest.TestCase):
         self.assertEqual(loc.evaluate('el => el.ownerDocument.URL'), target.url)
         self.assertEqual(server._chat_header_identity(target)['recruiter'], '测试招聘者')
 
+    def test_enter_chat_accepts_new_noopener_boss_chat_after_entry_click(self):
+        self.context.unroute('**/*')
+        self.context.route('**/*', lambda route: route.fulfill(status=200, content_type='text/html', body=document(CHAT)))
+        script = "document.querySelector('#communication-entry').onclick=()=>window.open('https://app.zhipin.com/web/geek/chat','_blank','noopener');"
+        self.page.set_content(document(DETAIL, script))
+        with self.fast_poll():
+            target, input_el = server._enter_chat(self.page, timeout=4)
+        self.assertIsNotNone(target)
+        self.assertTrue(target.evaluate('window.opener === null'))
+        self.assertEqual(target.url, 'https://app.zhipin.com/web/geek/chat')
+        self.assertEqual(input_el.get_attribute('id'), 'chat-input')
+
     def test_injection_uses_actual_selected_input_and_single_evaluate_argument(self):
         self.content(DETAIL + CHAT)
         self.assertIsNotNone(server._find_chat_input(self.page))
@@ -363,6 +376,82 @@ class ChatContextRegression(unittest.TestCase):
         self.assertEqual(self.page.evaluate('Number(document.body.dataset.sendCount)'), 1)
         self.assertEqual(self.page.locator('.item-myself .text span').inner_text(), GREETING)
         self.assertEqual(self.page.locator('#job-search').input_value(), '')
+
+    def test_first_contact_full_flow_confirms_bubble_without_chat_handoff(self):
+        with self.offline_greeting():
+            result = server.first_contact_greeting('offline-job', GREETING, expected=EXPECTED)
+        self.assertEqual(result['outcome'], 'sent')
+        self.assertTrue(result['textConfirmed'])
+        self.assertEqual(self.page.evaluate('Number(document.body.dataset.sendCount)'), 1)
+
+    def test_first_dialog_complete_flow_requires_transition_to_confirmed_chat(self):
+        dialog = (FIXTURES / 'start-chat-dialog.html').read_text(encoding='utf-8')
+        target_chat = CHAT.replace('测试招聘者', '测试 HR 甲')
+        original_click = server._click_chat_button
+        with self.offline_greeting(chat=dialog):
+            def click_and_wire(page, label):
+                clicked = original_click(page, label)
+                if clicked and page.locator('#text-send').count():
+                    page.evaluate("html => { document.querySelector('#text-send').onclick = () => { "
+                                  "const text = document.querySelector('#chat-input').innerText; "
+                                  "document.querySelector('.startchat-content').remove(); "
+                                  "document.body.insertAdjacentHTML('beforeend', html); "
+                                  "const li=document.createElement('li'); li.className='message-item item-myself'; "
+                                  "li.innerHTML='<div class=\"text\"><span></span></div>'; "
+                                  "li.querySelector('span').textContent=text; document.querySelector('.im-list').appendChild(li); "
+                                  "document.body.dataset.sendCount='1'; }; }", target_chat)
+                return clicked
+            with patch.object(server, '_click_chat_button', side_effect=click_and_wire):
+                result = server.first_contact_greeting('offline-job', GREETING,
+                                                       expected={'recruiterName': '测试 HR 甲'})
+        self.assertEqual(result['outcome'], 'sent', result)
+        self.assertTrue(result['textConfirmed'])
+        self.assertEqual(self.page.evaluate('Number(document.body.dataset.sendCount)'), 1)
+
+    def test_first_contact_existing_self_message_does_not_send(self):
+        chat = CHAT.replace('<ul class="im-list"></ul>', '<ul class="im-list"><li class="message-item item-myself"><div class="text"><span>之前的真实消息</span></div></li></ul>')
+        with self.offline_greeting(chat):
+            # 不依赖 fixture 的空白排版，明确把历史放入当前消息列表。
+            original_enter = server._enter_chat
+            def enter_with_history(page):
+                target, input_el = original_enter(page)
+                target.locator('.im-list').evaluate("el => el.innerHTML = '<li class=\"message-item item-myself\"><div class=\"text\"><span>之前的真实消息</span></div></li>'")
+                return target, input_el
+            with patch.object(server, '_enter_chat', side_effect=enter_with_history):
+                result = server.first_contact_greeting('offline-job', GREETING, expected=EXPECTED)
+        self.assertEqual(result['outcome'], 'already_contacted')
+        self.assert_no_send(result)
+
+    def test_first_contact_hr_reply_is_manual_even_after_own_message(self):
+        with self.offline_greeting():
+            original_enter = server._enter_chat
+            def enter_with_history(page):
+                target, input_el = original_enter(page)
+                target.locator('.im-list').evaluate("el => el.innerHTML = '<li class=\"message-item item-myself\"><div class=\"text\"><span>之前的消息</span></div></li><li class=\"message-item item-friend\"><div class=\"text\"><span>请介绍项目经历</span></div></li>'")
+                return target, input_el
+            with patch.object(server, '_enter_chat', side_effect=enter_with_history):
+                result = server.first_contact_greeting('offline-job', GREETING, expected=EXPECTED)
+        self.assertEqual(result['outcome'], 'manual_reply')
+        self.assert_no_send(result)
+
+    def test_first_contact_unconfirmed_bubble_stops_before_attachments(self):
+        with self.offline_greeting(bubble='none'), \
+                patch.object(server, '_confirm_message', return_value=False), \
+                patch.object(server, '_first_contact_attachments') as attachments:
+            result = server.first_contact_greeting('offline-job', GREETING, expected=EXPECTED)
+        self.assertEqual(result['outcome'], 'needs_review')
+        self.assertTrue(result['needsReview'])
+        self.assertEqual(self.page.evaluate('Number(document.body.dataset.sendCount)'), 1)
+        attachments.assert_not_called()
+
+    def test_first_contact_attachment_exception_keeps_confirmed_text(self):
+        with self.offline_greeting(), \
+                patch.object(server, '_first_contact_attachments', side_effect=RuntimeError('offline attachment failure')):
+            result = server.first_contact_greeting('offline-job', GREETING, expected=EXPECTED)
+        self.assertEqual(result['outcome'], 'sent')
+        self.assertTrue(result['textConfirmed'])
+        self.assertEqual(self.page.evaluate('Number(document.body.dataset.sendCount)'), 1)
+        self.assertTrue(result['attachmentWarnings'])
 
     def test_full_flow_popup_keeps_keyboard_and_confirmation_in_same_session(self):
         unrelated = self.context.new_page()
