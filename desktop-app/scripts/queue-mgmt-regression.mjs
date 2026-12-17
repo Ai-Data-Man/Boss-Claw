@@ -176,10 +176,13 @@ try {
     acFull.includes('要恢复请先打开右侧「HR 回复自动跟聊」开关')
       && /setWatch: \(on\) => \{[\s\S]{0,700}hrAutoReply === false/.test(acStoreFull));
   ok('H4 设置卡开关 UI 接线（AutoChat 页；关开关即停在跑监听）', acFull.includes('HR 回复自动跟聊') && /setConfig\(\{ hrAutoReply: v \}\)/.test(acFull) && /watchRunning\) setWatch\(false\)/.test(acFull));
-  // ===== I 城市过滤 + 重点关注（2026-12-10 交付二）=====
-  ok('I1 城市归档：远程语义复用 isRemoteWork + location 首段（同市不同区不分裂）', tkCode.includes('isRemoteWork(p.job?.title') && tkCode.includes("loc.split(/[·\\s]/)[0]"));
+  // ===== I 城市过滤 + 重点关注（2026-12-10 交付二；2026-12-17 判定抽到 tasksListFilter 纯函数，行为断言在 remote-jobs-regression T 组）=====
+  const tlf = readFileSync(join(root, 'src', 'lib', 'bossclaw', 'tasksListFilter.ts'), 'utf8');
+  ok('I1 城市归档：远程语义复用 isRemoteWork（喂全语料）+ location 首段（同市不同区不分裂）',
+    /isRemoteWork\(j\.title \|\| '', j\.cardText \|\| '', j\.description \|\| '', j\.location \|\| ''\)/.test(tlf) && tlf.includes("loc.split(/[·\\s]/)[0]"));
   ok('I2 starred 字段 + 星标切换按钮', typesSrc.includes('starred?: boolean') && /updatePending\(p\.id, \{ starred: !p\.starred \}\)/.test(tkCode));
-  ok('I3 过滤叠加：城市 × 重点关注 × 状态在同一 list memo', /cityFilter && cityOf\(p\) !== cityFilter/.test(tkCode) && /onlyStarred && !p\.starred/.test(tkCode) && tkCode.includes('只看重点关注') && tkCode.includes('按城市过滤'));
+  ok('I3 过滤叠加：城市 × 重点关注 × 状态经 passesTasksFilter（状态 Tab 不再短路）',
+    /passesTasksFilter\(p, \{ filter, showIgnored, cityFilter, onlyStarred \}\)/.test(tkCode) && tlf.includes('if (opts.cityFilter && cityOfJob(p.job) !== opts.cityFilter) return false;') && tlf.includes('if (opts.onlyStarred && !p.starred) return false;') && tkCode.includes('只看重点关注') && tkCode.includes('按城市过滤'));
   // ===== J Tasks 查看详情跟随引擎（2026-12-10 reopen 重写；行为验收在 scheduled-chat-regression V1/V2）=====
   ok('J1 Tasks 查看详情走 openDetailByEngine（不再直连 external.open）', !/external\.open\(/.test(tkCode) && /onClick=\{\(\) => openDetailByEngine\(p\.job\)\}/.test(tkCode));
   ok('J2 openDetailByEngine 用 viewChannelFor 分流；stealth 失败只提示、不换引擎；webview/cloak 走跨页请求',

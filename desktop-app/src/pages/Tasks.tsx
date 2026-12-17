@@ -34,7 +34,7 @@ import { useAppStore } from '@/store/useAppStore';
 import { useSettingsStore } from '@/store/useSettingsStore';
 import { useScheduleStore } from '@/store/useScheduleStore';
 import { rerankPending, promoteApprovedToQueue } from '@/lib/bossclaw/priority';
-import { isRemoteWork } from '@/lib/bossclaw/remoteJobs';
+import { cityOfJob, passesTasksFilter } from '@/lib/bossclaw/tasksListFilter';
 import { camoufoxView } from '@/lib/bossclaw/camoufox';
 import { viewChannelFor } from '@/lib/bossclaw/engineRouting';
 import { pendingStatusMeta } from '@/lib/bossclaw/taskState';
@@ -209,7 +209,7 @@ export default function Tasks() {
     setIvTarget(null);
   };
 
-  const isHiddenStatus = (status: PendingStatus) => status === 'ignored' || status === 'skipped';
+  const isHiddenStatus = (status: PendingStatus) => status === 'ignored' || status === 'skipped'; // 口径唯一权威在 tasksListFilter.ts
 
   // ===== 查看详情跟随引擎设定（2026-12-10 reopen 重写）=====
   // 判据独立：viewChannelFor（查看语义=「跟当前设定的引擎走」，与投递判据分开）。
@@ -231,33 +231,19 @@ export default function Tasks() {
     useAppStore.getState().requestJobView({ url, title: String(job?.title || ''), platform });
   };
 
-  // ===== 城市过滤 + 重点关注（2026-12-10，spec §3）=====
-  // 城市归档口径：远程语义（标题/地点含远程办公信号，复用 remoteJobs.isRemoteWork）归「远程」档；
-  // 其余取 location 首段（·/空格 之前的城市名），同城市不同区不分裂。
-  const cityOf = (p: PendingItem): string => {
-    if (isRemoteWork(p.job?.title || '', '', p.job?.location || '')) return '远程';
-    const loc = String(p.job?.location || '').trim();
-    if (!loc) return '未标注';
-    return loc.split(/[·\s]/)[0].trim() || '未标注';
-  };
+  // ===== 城市过滤 + 重点关注（2026-12-10，spec §3；2026-12-17 修两处失效）=====
+  // 城市归档与列表过滤的判定抽到 tasksListFilter.ts（纯函数，回归可断言）：
+  //   ① 状态 Tab 下城市/重点关注同样生效（此前被 `return p.status === filter` 提前短路）；
+  //   ② 远程归档喂全语料（标题/卡片文本/JD 正文/地点）——远程岗 location 是注册地，
+  //      只看标题+地点会把「仅 JD 写支持远程」的岗混进注册地城市。
   const [cityFilter, setCityFilter] = useState<string | undefined>(undefined);
   const [onlyStarred, setOnlyStarred] = useState(false);
 
   const list = useMemo(
     () =>
-      rerankPending(pending, config).filter((p) => {
-        if (p.status === 'watchlisted') return false;
-        if (filter !== 'all') return p.status === filter;
-        // 「全部」只展示尚未投递的岗位（与工作台同口径）：sent 是终态，混进总览会让列表越用越长。
-        // 已投递记录完整保留，可通过「已投递」筛选单独查看、逐条删除或一次清理。
-        if (filter === 'all' && p.status === 'sent') return false;
-        if (filter === 'all' && !showIgnored && isHiddenStatus(p.status)) return false;
-        // 城市过滤（叠加）
-        if (cityFilter && cityOf(p) !== cityFilter) return false;
-        // 只看重点关注（叠加）
-        if (onlyStarred && !p.starred) return false;
-        return true;
-      }),
+      rerankPending(pending, config).filter((p) =>
+        passesTasksFilter(p, { filter, showIgnored, cityFilter, onlyStarred })
+      ),
     [pending, config, filter, showIgnored, cityFilter, onlyStarred]
   );
 
@@ -273,7 +259,7 @@ export default function Tasks() {
     const counts = new Map<string, number>();
     const citiesSource = [...base.filter((p) => p.status !== 'watchlisted'), ...held];
     for (const p of citiesSource) {
-      const c = cityOf(p);
+      const c = cityOfJob(p.job);
       counts.set(c, (counts.get(c) || 0) + 1);
     }
     return [...counts.entries()]
@@ -713,7 +699,7 @@ export default function Tasks() {
       </Card>
 
       <WatchlistPanel onOpen={(job) => openDetailByEngine(job)} items={pending.filter((p) =>
-        p.status === 'watchlisted' && (!cityFilter || cityOf(p) === cityFilter) && (!onlyStarred || p.starred))} />
+        p.status === 'watchlisted' && (!cityFilter || cityOfJob(p.job) === cityFilter) && (!onlyStarred || p.starred))} />
 
       {/* 岗位筛选工具栏 */}
       <Card size="small" style={{ marginBottom: 16 }}>

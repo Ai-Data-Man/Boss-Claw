@@ -33,7 +33,7 @@ try {
   const outfile = join(temporary, 'remote.cjs');
   await build({
     stdin: {
-      contents: "export * from './src/lib/bossclaw/remoteJobs'; export * from './src/lib/bossclaw/searchUrl'; export * from './src/lib/bossclaw/platformUrls'; export * from './src/lib/bossclaw/jobMatch'; export * from './src/lib/bossclaw/targetLocations';",
+      contents: "export * from './src/lib/bossclaw/remoteJobs'; export * from './src/lib/bossclaw/searchUrl'; export * from './src/lib/bossclaw/platformUrls'; export * from './src/lib/bossclaw/jobMatch'; export * from './src/lib/bossclaw/targetLocations'; export * from './src/lib/bossclaw/tasksListFilter';",
       loader: 'ts', resolveDir: root,
     },
     bundle: true, format: 'cjs', platform: 'node', outfile, logLevel: 'silent',
@@ -176,6 +176,38 @@ try {
       ok('A8 读取本机已安装产物', false, String((e && e.message) || e));
     }
   }
+
+  // ===== T 组：任务进度列表过滤（2026-12-17 现场缺陷回归）=====
+  // 现场：已投递 Tab 选「远程」，列表仍显示 50 个武汉岗——状态 Tab 下 `return p.status===filter`
+  // 提前短路，城市/重点关注整段失效（合并裁决把条件顺序放错）；且远程归档只喂标题+地点，
+  // 「仅 JD 写支持远程」的岗混进注册地城市。判定抽为 tasksListFilter 纯函数后在此逐条断言。
+  const item = (over = {}) => ({
+    id: over.id || 't1', status: 'sent', createdAt: 1,
+    job: { title: '高级后端开发', company: 'X', location: '武汉·洪山区', platform: 'boss', ...over.job },
+    ...over,
+  });
+  // T1 状态 Tab 下城市过滤必须生效（现场缺陷本体：已投递 + 远程 → 武汉岗不可见）
+  ok('T1 已投递 Tab + 城市=远程 → 武汉岗不可见', m.passesTasksFilter(item(), { filter: 'sent', showIgnored: false, cityFilter: '远程' }) === false);
+  ok('T1 已投递 Tab + 城市=远程 → 远程岗可见', m.passesTasksFilter(item({ job: { location: '远程' } }), { filter: 'sent', showIgnored: false, cityFilter: '远程' }) === true);
+  ok('T1 状态 Tab 不匹配的岗位不可见', m.passesTasksFilter(item({ status: 'pending' }), { filter: 'sent', showIgnored: false }) === false);
+  // T2 状态 Tab 下只看重点关注同样生效（同一短路波及）
+  ok('T2 已投递 Tab + 只看重点关注 → 未星标不可见', m.passesTasksFilter(item(), { filter: 'sent', showIgnored: false, onlyStarred: true }) === false);
+  ok('T2 已投递 Tab + 只看重点关注 → 星标可见', m.passesTasksFilter(item({ starred: true }), { filter: 'sent', showIgnored: false, onlyStarred: true }) === true);
+  // T3 「全部」Tab 语义不回归：sent 隐藏、忽略态默认隐藏、showIgnored 放行
+  ok('T3 全部 Tab 隐藏 sent', m.passesTasksFilter(item(), { filter: 'all', showIgnored: false }) === false);
+  ok('T3 全部 Tab 默认隐藏 ignored', m.passesTasksFilter(item({ status: 'ignored' }), { filter: 'all', showIgnored: false }) === false);
+  ok('T3 全部 Tab showIgnored 放行 ignored', m.passesTasksFilter(item({ status: 'ignored' }), { filter: 'all', showIgnored: true }) === true);
+  ok('T3 关注暂存任何 Tab 不可见', m.passesTasksFilter(item({ status: 'watchlisted' }), { filter: 'all', showIgnored: true }) === false);
+  // T4 远程归档喂全语料（缺陷②）：仅 JD 写「支持远程」的注册地岗也要归「远程」
+  ok('T4 仅 JD 写支持远程 → 归远程档', m.cityOfJob({ title: 'Java开发', location: '宁波', description: '本岗位支持远程办公，分布式协作' }) === '远程');
+  ok('T4 仅卡片文本写居家办公 → 归远程档', m.cityOfJob({ title: 'Java开发', location: '深圳', cardText: '居家办公 五险' }) === '远程');
+  ok('T4 标题含远程岗 → 归远程档', m.cityOfJob({ title: '远程Java工程师', location: '乌鲁木齐' }) === '远程');
+  ok('T4 无远程信号的注册地岗 → 归注册城市', m.cityOfJob({ title: 'Java开发', location: '武汉·洪山区' }) === '武汉');
+  ok('T4 远程面试（非办公）→ 不归远程档', m.cityOfJob({ title: 'Java开发', location: '武汉', description: '流程：远程面试，到岗坐班' }) === '武汉');
+  ok('T4 地点为规范「远程」→ 归远程档', m.cityOfJob({ location: '远程' }) === '远程');
+  ok('T4 空地点 → 未标注', m.cityOfJob({}) === '未标注');
+  // T5 城市=武汉 时远程岗被排除（用户诉求的反向：远程不再混进城市档）
+  ok('T5 城市=武汉 → 远程岗不可见', m.passesTasksFilter(item({ job: { location: '远程' } }), { filter: 'sent', showIgnored: false, cityFilter: '武汉' }) === false);
 } catch (e) {
   ok('回归执行', false, String((e && e.stack) || e));
 } finally {
