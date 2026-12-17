@@ -40,7 +40,8 @@ try {
   const out = join(temp, 'logic.cjs');
   await build({
     stdin: { resolveDir: root, loader: 'ts', contents: `
-export { camoufoxSend } from './src/lib/bossclaw/camoufox';
+export { camoufoxSend, camoufoxClosedVerdict } from './src/lib/bossclaw/camoufox';
+export { closedSkipPatch } from './src/lib/bossclaw/liveness';
 export { resolveFirstContactResult } from './src/lib/bossclaw/firstContactResult';
 export { useSettingsStore } from './src/store/useSettingsStore';
 export { platformSupports } from './src/lib/bossclaw/platforms';
@@ -91,6 +92,34 @@ export { platformSupports } from './src/lib/bossclaw/platforms';
     await test(name, () => assert.equal(M.resolveFirstContactResult(input, platform).kind, expected));
   }
 
+  const closedInput = {
+    ok: false, sent: false, outcome: 'failed', code: 404,
+    jobLiveness: { text: '职位已关闭', url: 'https://www.zhipin.com/job_detail/offline.html' },
+  };
+  await test('无沟通入口且当前岗位明确关闭，按共享探活规则识别', () => {
+    const result = M.resolveFirstContactResult(closedInput, 'boss');
+    assert.equal(result.kind, 'closed');
+    assert.equal(result.verdict.signal, 'text');
+    assert.equal(result.verdict.evidence, '职位已关闭');
+  });
+  await test('关闭判据不能覆盖发送事实、待核实、冲突和风控', () => {
+    for (const extra of [
+      { code: 35 }, { code: 32 }, { code: 36 }, { code: 602 }, { conflict: true },
+      { needsReview: true }, { outcome: 'needs_review' }, { sent: true },
+      { outcome: 'sent', sent: true, textConfirmed: true }, { attempted: true },
+    ]) assert.notEqual(M.resolveFirstContactResult({ ...closedInput, ...extra }, 'boss').kind, 'closed');
+  });
+  await test('普通缺按钮、在招、正文长句和错误地址不能当关闭跳过', () => {
+    for (const input of [
+      { ...closedInput, jobLiveness: undefined },
+      { ...closedInput, jobLiveness: { ...closedInput.jobLiveness, text: '招聘中' } },
+      { ...closedInput, jobLiveness: { ...closedInput.jobLiveness, text: '上一轮招聘已结束，欢迎投递下一轮，我们继续招募有经验的优秀工程师' } },
+      { ...closedInput, jobLiveness: { ...closedInput.jobLiveness, url: 'https://other.invalid/job_detail/offline.html' } },
+      { ...closedInput, jobLiveness: { ...closedInput.jobLiveness, url: 'https://www.zhipin.com/web/geek/chat' } },
+      { ...closedInput, sent: undefined },
+    ]) assert.equal(M.resolveFirstContactResult(input, 'boss').kind, 'failed');
+  });
+
   const main = readFileSync(join(root, 'electron/main.cjs'), 'utf8');
   const ipcStart = main.indexOf("safeHandle('jc:camoufox-call',");
   const ipcEnd = main.indexOf('\n});', ipcStart) + 4;
@@ -139,16 +168,19 @@ export { platformSupports } from './src/lib/bossclaw/platforms';
   const start = source.indexOf('  const deliverCamoufox = async');
   const end = source.indexOf('  /** 通道 C：', start);
   assert.ok(start >= 0 && end > start);
-  const compiled = await transform(`${source.slice(start, end)}\nglobalThis.deliverCamoufox = deliverCamoufox;`, { loader: 'ts' });
+  const skipStart = source.indexOf('  const skipClosedJob =');
+  const skipEnd = source.indexOf('\n  };', skipStart) + 5;
+  assert.ok(skipStart >= 0 && skipEnd > skipStart);
+  const compiled = await transform(`${source.slice(skipStart, skipEnd)}\n${source.slice(start, end)}\nglobalThis.deliverCamoufox = deliverCamoufox;`, { loader: 'ts' });
   async function run(result, options = {}) {
-    const item = {
+    let item = {
       id: 'offline', status: 'approved_queue', deliveryGreeting: '您好，希望进一步沟通该岗位。', createdAt: 1,
       job: { platform: options.platform || 'boss', jobId: 'offline', url: 'https://offline.invalid/job', company: '夹具科技', recruiterName: '招聘者甲', title: '工程师' },
       ...options.item,
     };
     const config = { camoufox: { os: 'windows' }, sendResumeImage: true, sendOnlineResume: true, attachmentDelaySeconds: 0 };
     const effects = { sends: [], pauses: [], logs: [], next: 0, delivered: 0, released: 0, claimed: 0 };
-    const patch = (_id, change) => Object.assign(item, change);
+    const patch = (_id, change) => { item = { ...item, ...change }; };
     const settings = { getState: () => ({ config, setConfig: (change) => Object.assign(config, change) }) };
     const context = vm.createContext({
       useDataStore: { getState: () => ({ pending: [item], imageResumes: [{ name: 'fixture.png', data: 'data:image/png;base64,AA==' }] }) },
@@ -159,9 +191,11 @@ export { platformSupports } from './src/lib/bossclaw/platforms';
       releaseDelivery: () => { effects.released++; },
       camoufoxStatus: async () => ({ ready: options.ready !== false }),
       platformSupports: M.platformSupports, resolveFirstContactResult: M.resolveFirstContactResult,
+      closedSkipPatch: M.closedSkipPatch, activeTabRef: { current: null },
       camoufoxSend: async (...args) => {
         effects.sends.push(args);
         if (options.throwSend) throw new Error('offline transport interrupted');
+        if (options.resultPatch) patch(item.id, options.resultPatch);
         return result;
       },
       updatePending: patch, setApplyStage() {}, recomputeStats() {},
@@ -199,6 +233,40 @@ export { platformSupports } from './src/lib/bossclaw/platforms';
       assert.equal(effects.sends.length, 1);
     });
   }
+  await test('工作台关闭岗位沿用真实 skipClosedJob，跳过后继续且不计成功', async () => {
+    const { item, effects } = await run(closedInput);
+    assert.equal(item.status, 'skipped');
+    assert.ok(item.closedDetectedAt > 0);
+    assert.match(item.closedReason, /职位已关闭/);
+    assert.equal(item.retryable, false);
+    assert.equal(item.sentAt, undefined);
+    assert.equal(effects.delivered, 0);
+    assert.equal(effects.pauses.length, 0);
+    assert.equal(effects.next, 1);
+    assert.equal(effects.released, 1);
+    const following = await run({ ok: true, sent: true, outcome: 'sent', textConfirmed: true });
+    assert.equal(following.item.status, 'sent');
+    assert.equal(following.effects.delivered, 1);
+  });
+  await test('关闭结果返回前的人工确认与保护状态不能被覆盖', async () => {
+    for (const change of [
+      { status: 'sent', sentAt: 123 }, { status: 'failed', needsReview: true, retryable: false, error: '人工核对中' },
+      { status: 'failed', riskBlocked: true, retryable: false, error: '人工处理风险中' }, { status: 'pending' },
+    ]) {
+      const { item, effects } = await run(closedInput, { resultPatch: change });
+      for (const [key, value] of Object.entries(change)) assert.equal(item[key], value);
+      assert.equal(item.closedDetectedAt, undefined);
+      assert.equal(effects.next, 0);
+      assert.equal(effects.pauses.length, 1);
+    }
+  });
+  await test('工作台没有关闭证据的 404 仍失败暂停，不能伪装已关闭', async () => {
+    const { item, effects } = await run({ ok: false, sent: false, outcome: 'failed', code: 404 });
+    assert.equal(item.status, 'failed');
+    assert.equal(item.closedDetectedAt, undefined);
+    assert.equal(effects.next, 0);
+    assert.equal(effects.pauses.length, 1);
+  });
   await test('找不到窗口明确失败并暂停，继续沟通文案不触发转队列', async () => {
     const { item, effects } = await run({ ok: false, outcome: 'failed', code: 500, message: '未找到聊天输入框，需继续沟通多次' });
     assert.equal(item.status, 'failed');

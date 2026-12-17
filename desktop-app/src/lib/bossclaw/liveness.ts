@@ -184,7 +184,7 @@ export function closedSkipPatch(
   now: number = Date.now()
 ): Partial<PendingItem> & Pick<PendingItem, 'status'> {
   const reason = verdict.reason || '岗位已关闭';
-  return { status: 'skipped', error: reason, closedDetectedAt: now, closedReason: reason };
+  return { status: 'skipped', error: reason, retryable: false, closedDetectedAt: now, closedReason: reason };
 }
 
 /** 该岗位是否已被探活判定为「已关闭」（UI 用它出中立标签，不要拿 status==='skipped' 反推） */

@@ -13,7 +13,7 @@ import { useRuntimeLogsStore } from '@/store/useRuntimeLogsStore';
 import { useSettingsStore } from '@/store/useSettingsStore';
 import {
   camoufoxChat, camoufoxChatWatch, camoufoxRestart, isCamoufoxStopCode, isCamoufoxEnvCode,
-  isPermanentCamoufoxFailure,
+  isPermanentCamoufoxFailure, camoufoxClosedVerdict,
   type CamoufoxChatResult, type ChatHistoryEntry, type ChatWatchConversation,
 } from '@/lib/bossclaw/camoufox';
 import {
@@ -39,6 +39,7 @@ import { hrReplyConvKey, notifyHrReply } from '@/lib/notify';
 import { autoOutcomePatch } from '@/lib/bossclaw/outcome';
 import { relevanceGate } from '@/lib/bossclaw/relevance';
 import { parseReviewReason } from '@/lib/bossclaw/reviewReason';
+import { closedSkipPatch } from '@/lib/bossclaw/liveness';
 import type { PendingItem, ImageResume, JobPlatform, ProgressStage } from '@/lib/bossclaw/types';
 
 type ChatJobOutcome = 'success' | 'failed' | 'stop' | 'continue' | 'retry';
@@ -255,7 +256,7 @@ async function aiReplyAndSend(args: {
   run: EngineRun;
   /** 会话记录引用（由 chatJob 按沟通结果返回的核验身份构造，F59）：历史与事件的写入定位 */
   conversationRef?: ConversationRef;
-}): Promise<{ outcome: 'sent' | 'rejected' | 'none' | 'stop' | 'unavailable' | 'invalidated' | 'cancelled'; result?: CamoufoxChatResult }> {
+}): Promise<{ outcome: 'sent' | 'rejected' | 'none' | 'stop' | 'unavailable' | 'invalidated' | 'cancelled' | 'protected'; result?: CamoufoxChatResult }> {
   const { item, jobId, title, company, hrMessage, hrHistory, baseOpts, run } = args;
   const { updatePending } = useDataStore.getState();
   const { addChatLog, addLog } = useRuntimeLogsStore.getState();
@@ -467,6 +468,18 @@ async function aiReplyAndSend(args: {
   // 而岗位又已按失败收口 —— 等于这条 HR 消息永久得不到回复。失败时不落指纹，下一轮可重试。
   const replySentOk = Boolean(replySend.result?.ok && replySend.result?.sent);
   if (!replySentOk) {
+    const closed = platform === 'boss' ? camoufoxClosedVerdict(replySend.result) : null;
+    if (closed) {
+      const current = useDataStore.getState().pending.find((p) => p.id === item.id);
+      if (current?.needsReview || current?.riskBlocked) return { outcome: 'protected', result: replySend.result };
+      const contacted = current?.status === 'sent' || Boolean(current?.sentAt || current?.replySentAt);
+      if (current && !contacted && ['approved', 'approved_queue', 'opened'].includes(current.status)) {
+        updatePending(item.id, closedSkipPatch(closed));
+      }
+      addChatLog({ level: 'warn', stage: 'skip', jobId, jobTitle: title, company,
+        msg: `岗位已关闭，本次未发送回复${contacted ? '，保留历史投递记录' : ''}：${closed.reason}` });
+      return { outcome: 'none', result: replySend.result };
+    }
     addChatLog({
       level: 'error', stage: 'confirm', jobId, jobTitle: title, company,
       msg: `AI 回复发送未确认成功：${String(replySend.result?.message || replySend.result?.error || '未知原因')}`,
@@ -761,7 +774,7 @@ async function chatJob(item: PendingItem, run: EngineRun): Promise<ChatJobOutcom
       }
       // 用户停止：整体停止本运行（:1054 的 stop 处理），但**不改岗位状态**——岗位保留、不计成功，
       // 与上方首次沟通前的取消检查（:337-340）语义一致（F51）
-      if (replyOut.outcome === 'cancelled') {
+      if (replyOut.outcome === 'cancelled' || replyOut.outcome === 'protected') {
         return 'stop';
       }
       // 模式切换作废 / 外部不可用：延迟约 10 分钟重试（不写指纹、不改岗位状态，F42）
@@ -871,6 +884,19 @@ async function chatJob(item: PendingItem, run: EngineRun): Promise<ChatJobOutcom
         errorDetail: msg,
       });
       return 'stop';
+    }
+    const closed = platform === 'boss' ? camoufoxClosedVerdict(result) : null;
+    if (closed) {
+      const current = useDataStore.getState().pending.find((p) => p.id === item.id);
+      if (current?.needsReview || current?.riskBlocked) return 'stop';
+      const nowContacted = current?.status === 'sent' || Boolean(current?.sentAt || current?.replySentAt);
+      if (current && !nowContacted && ['approved', 'approved_queue', 'opened'].includes(current.status)) {
+        updatePending(item.id, closedSkipPatch(closed));
+      }
+      addChatLog({ level: 'warn', stage: 'skip', jobId, jobTitle: title, company,
+        msg: `岗位已关闭，跳过本次沟通${nowContacted ? '，保留历史投递记录' : ''}：${closed.reason}` });
+      addLog('warn', `岗位已关闭，跳过本次沟通：${title}（${closed.reason}）`);
+      return 'continue';
     }
     updatePending(item.id, { status: 'failed', error: msg, retryable: true });
     addChatLog({

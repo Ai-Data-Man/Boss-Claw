@@ -1528,6 +1528,32 @@ def _chat_form(page) -> str:
         return 'none'
 
 
+def _job_liveness_evidence(page) -> dict | None:
+    """只读当前岗位详情的状态短文本；关闭判定由客户端 liveness.ts 统一执行。"""
+    try:
+        u = urlparse(str(page.url or ''))
+        if u.scheme not in ('http', 'https') or (u.hostname or '').lower() not in ('www.zhipin.com', 'zhipin.com') \
+                or not re.fullmatch(r'/job_detail/[^/]+\.html', u.path):
+            return None
+        text = page.evaluate("""() => {
+            const visible = el => {
+                const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+                return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden';
+            };
+            const banners = [...document.querySelectorAll('.job-banner')].filter(visible);
+            if (banners.length !== 1) return '';
+            const states = [...banners[0].querySelectorAll('.job-status')].filter(visible);
+            if (states.length !== 1) return '';
+            const text = (states[0].innerText || '').replace(/\\s+/g, ' ').trim();
+            return text.length <= 30 ? text : '';
+        }""")
+        if isinstance(text, str) and text:
+            return {'text': text, 'url': f'{u.scheme}://{u.netloc}{u.path}'}
+    except Exception:
+        pass
+    return None
+
+
 def _enter_chat(page, timeout: int = 28):
     """健壮进入沟通页面（对齐 job-claw-main enterChat / waitForChatReady）：
     1) 轮询聊天输入框；2) 自动点掉「已开始沟通」弹窗；3) 未就绪则真实点击/重点「立即沟通·继续沟通」；
@@ -1583,7 +1609,9 @@ def _enter_chat(page, timeout: int = 28):
         if state == 'not_found':
             no_btn += 1
             if no_btn >= 4:
-                return None, {"code": 404, "message": "未找到沟通按钮（岗位可能已下架或页面未加载）"}
+                evidence = _job_liveness_evidence(page)
+                return None, {"code": 404, "message": "未找到沟通按钮（岗位可能已下架或页面未加载）",
+                              **({'jobLiveness': evidence} if evidence else {})}
         else:
             no_btn = 0
             href = _chat_button_link(page)
@@ -2152,9 +2180,13 @@ def _chat_flow(job_id: str, greeting: str, os_name: str | None = None,
         if target_page is None or input_el is None or isinstance(input_el, dict):
             save_cookies(page.context)
             err = input_el if isinstance(input_el, dict) else {}
+            evidence = err.get('jobLiveness')
+            if evidence and urlparse(evidence.get('url', '')).path != f'/job_detail/{job_id}.html':
+                evidence = None
             return {"ok": False, "code": err.get('code', 500), "sent": False,
                     "message": err.get('message', '沟通窗口未打开'),
-                    "external": bool(err.get('external'))}
+                    "external": bool(err.get('external')),
+                    **({'jobLiveness': evidence} if evidence else {})}
 
         try:
             # 后台模式下窗口已最小化，bring_to_front 会把窗口拉回前台违背后台化目标；

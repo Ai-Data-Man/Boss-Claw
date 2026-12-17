@@ -8,6 +8,7 @@
 // 窗口后台化开关：camoufoxCall 随每次请求下发 background 标志——
 // 桥是常驻进程、env 只读一次，请求级下发才能让设置页开关立即生效。
 import { useSettingsStore } from '@/store/useSettingsStore';
+import { judgeLiveness, type LivenessVerdict } from './liveness';
 
 /**
  * 单次搜索页数上限（issue #7）。
@@ -100,8 +101,36 @@ export interface CamoufoxSearchResult {
   pages?: number;
 }
 
+export interface CamoufoxJobLivenessEvidence {
+  /** 当前岗位详情顶部的可见状态短文本，不含 JD、推荐岗位或聊天正文。 */
+  text: string;
+  url: string;
+}
+
+/** 仅解释明确的发送前无入口结果，不能用关闭证据覆盖已发、待核实或风控。 */
+export function camoufoxClosedVerdict(result: {
+  code?: number; sent?: boolean; needsReview?: boolean; conflict?: boolean;
+  attempted?: boolean; textConfirmed?: boolean; outcome?: string;
+  jobLiveness?: CamoufoxJobLivenessEvidence;
+}): LivenessVerdict | null {
+  if (result.code !== 404 || result.sent !== false || result.needsReview || result.conflict
+    || result.attempted || result.textConfirmed || (result.outcome && result.outcome !== 'failed')) return null;
+  const evidence = result.jobLiveness;
+  if (!evidence || typeof evidence.text !== 'string' || typeof evidence.url !== 'string') return null;
+  try {
+    const url = new URL(evidence.url);
+    if (!['http:', 'https:'].includes(url.protocol)
+      || !['www.zhipin.com', 'zhipin.com'].includes(url.hostname)
+      || !/^\/job_detail\/[^/]+\.html$/.test(url.pathname)) return null;
+  } catch { return null; }
+  const verdict = judgeLiveness({ text: evidence.text, platform: 'boss' });
+  return verdict.dead ? verdict : null;
+}
+
 export interface CamoufoxSendResult {
   ok: boolean;
+  jobLiveness?: CamoufoxJobLivenessEvidence;
+  attempted?: boolean;
   sent?: boolean;
   outcome?: 'sent' | 'already_contacted' | 'manual_reply' | 'failed' | 'needs_review' | 'external';
   /** 本次新增文字气泡已确认，不能由 API 回执或「继续沟通」按钮代替。 */
@@ -126,6 +155,8 @@ export interface ChatHistoryEntry {
 
 export interface CamoufoxChatResult {
   ok: boolean;
+  jobLiveness?: CamoufoxJobLivenessEvidence;
+  attempted?: boolean;
   sent?: boolean;
   needsReview?: boolean;
   reviewReason?: import('./reviewReason').ReviewReason;

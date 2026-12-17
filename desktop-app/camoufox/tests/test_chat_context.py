@@ -217,6 +217,90 @@ class ChatContextRegression(unittest.TestCase):
         self.assertEqual(loc.get_attribute('id'), 'chat-input')
         self.assertEqual(server._chat_header_identity(target)['recruiter'], '测试招聘者')
 
+    def test_missing_entry_returns_current_job_status_evidence_without_clicking(self):
+        self.context.unroute('**/*')
+        self.context.route('**/*', lambda route: route.fulfill(status=200,
+            content_type='text/html', body=document('<div class="job-banner"><div class="job-status">职位已关闭</div></div>')))
+        self.page.goto('https://www.zhipin.com/job_detail/offline.html', wait_until='domcontentloaded')
+        with self.fast_poll(), patch.object(server, '_click_chat_button') as click:
+            target, error = server._enter_chat(self.page, timeout=3)
+        self.assertIsNone(target)
+        self.assertEqual(error['code'], 404)
+        self.assertEqual(error['jobLiveness'], {'text': '职位已关闭',
+            'url': 'https://www.zhipin.com/job_detail/offline.html'})
+        click.assert_not_called()
+
+    def test_job_status_probe_ignores_jd_recommendations_hidden_and_ambiguous_states(self):
+        self.context.unroute('**/*')
+        self.context.route('**/*', lambda route: route.fulfill(status=200,
+            content_type='text/html', body=document('')))
+        self.page.goto('https://www.zhipin.com/job_detail/offline.html', wait_until='domcontentloaded')
+        for body in (
+            '<div class="job-banner"><div class="job-status">招聘中</div></div><article>上一轮职位已关闭</article>',
+            '<div class="job-banner"><div class="job-status">招聘中</div></div><section class="recommend-jobs"><div class="job-status">职位已关闭</div></section>',
+        ):
+            with self.subTest(body=body):
+                self.content(body)
+                self.assertEqual(server._job_liveness_evidence(self.page)['text'], '招聘中')
+        for body in (
+            '<article><div class="job-status">职位已关闭</div></article>',
+            '<div class="job-banner" hidden><div class="job-status">职位已关闭</div></div>',
+            '<div class="job-banner"><div class="job-status" hidden>职位已关闭</div></div>',
+            '<div class="job-banner"><div class="job-status">职位已关闭</div><div class="job-status">招聘中</div></div>',
+            '<div class="job-banner"><div class="job-status">职位已关闭</div></div>' * 2,
+        ):
+            with self.subTest(body=body):
+                self.content(body)
+                self.assertIsNone(server._job_liveness_evidence(self.page))
+        self.page.goto('https://other.invalid/job_detail/offline.html', wait_until='domcontentloaded')
+        self.content('<div class="job-banner"><div class="job-status">职位已关闭</div></div>')
+        self.assertIsNone(server._job_liveness_evidence(self.page))
+
+    def test_closed_evidence_does_not_hide_verification_or_click_active_entry(self):
+        self.context.unroute('**/*')
+        self.context.route('**/*', lambda route: route.fulfill(status=200,
+            content_type='text/html', body=document('<div class="job-banner"><div class="job-status">职位已关闭</div></div><div>请完成验证</div>')))
+        self.page.goto('https://www.zhipin.com/job_detail/offline.html', wait_until='domcontentloaded')
+        with self.fast_poll(), patch.object(server, '_click_chat_button') as click:
+            target, error = server._enter_chat(self.page, timeout=3)
+        self.assertIsNone(target)
+        self.assertEqual(error['code'], 35)
+        self.assertNotIn('jobLiveness', error)
+        click.assert_not_called()
+
+    def test_first_contact_missing_entry_keeps_page_evidence_and_never_sends(self):
+        with self.offline_greeting():
+            self.context.unroute('**/*')
+            self.context.route('**/*', lambda route: route.fulfill(status=200,
+                content_type='text/html', body=document('<nav class="nav-resume-box">在线简历</nav>'
+                    '<div class="job-banner"><div class="job-status">职位已关闭</div></div>')))
+            with patch.object(server, '_send_chat_text') as send, patch.object(server, '_click_chat_button') as click:
+                result = server.first_contact_greeting('offline-job', GREETING, expected=EXPECTED)
+        self.assertFalse(result['sent'])
+        self.assertEqual(result['outcome'], 'failed')
+        self.assertEqual(result['code'], 404)
+        self.assertEqual(result['jobLiveness']['text'], '职位已关闭')
+        send.assert_not_called()
+        click.assert_not_called()
+
+    def test_different_job_redirect_cannot_close_the_requested_job(self):
+        with self.offline_greeting():
+            self.context.unroute('**/*')
+            def respond(route):
+                if '/job_detail/offline-job.html' in route.request.url:
+                    route.fulfill(status=302, headers={'location': '/job_detail/other-job.html'})
+                else:
+                    route.fulfill(status=200, content_type='text/html', body=document(
+                        '<nav class="nav-resume-box">在线简历</nav>'
+                        '<div class="job-banner"><div class="job-status">职位已关闭</div></div>'))
+            self.context.route('**/*', respond)
+            with patch.object(server, '_send_chat_text') as send:
+                result = server.first_contact_greeting('offline-job', GREETING, expected=EXPECTED)
+        self.assertFalse(result['sent'])
+        self.assertEqual(result['code'], 404)
+        self.assertNotIn('jobLiveness', result)
+        send.assert_not_called()
+
     def test_enter_chat_waits_for_delayed_input_after_same_tab_navigation(self):
         self.context.unroute('**/*')
         def respond(route):

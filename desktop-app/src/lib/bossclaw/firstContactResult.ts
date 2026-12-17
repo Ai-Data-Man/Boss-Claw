@@ -1,4 +1,5 @@
-import type { CamoufoxSendResult } from './camoufox';
+import { camoufoxClosedVerdict, type CamoufoxSendResult } from './camoufox';
+import type { LivenessVerdict } from './liveness';
 import { parseReviewReason, type ReviewReason } from './reviewReason';
 
 export type FirstContactResult =
@@ -6,6 +7,7 @@ export type FirstContactResult =
   | { kind: 'already_contacted'; message: string }
   | { kind: 'manual_reply'; message: string }
   | { kind: 'external'; message: string }
+  | { kind: 'closed'; verdict: LivenessVerdict }
   | { kind: 'failed'; message: string; retryable: boolean; riskBlocked: boolean; code?: number }
   | { kind: 'needs_review'; message: string; reason: ReviewReason; code?: number; riskBlocked?: boolean };
 
@@ -37,6 +39,8 @@ export function resolveFirstContactResult(result: CamoufoxSendResult, platform: 
   if (result.sent || result.outcome === 'sent') {
     return { kind: 'needs_review', message: '发送结果缺少本次文字确认，请人工核对，禁止自动重发', reason: 'no_bubble' };
   }
+  const closed = platform === 'boss' ? camoufoxClosedVerdict(result) : null;
+  if (closed) return { kind: 'closed', verdict: closed };
   // 新客户端连到旧桥、请求中断或协议不完整时，不能假定对方没有收到消息。
   if (platform === 'boss' && result.outcome !== 'failed' && ![31, 37, 38, 400, 404].includes(code ?? -1)) {
     return { kind: 'needs_review', message: `${message}（发送桥未返回明确的首次投递结果，请人工核对）`, reason: 'no_bubble' };

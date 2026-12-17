@@ -2642,6 +2642,17 @@ export default function Workbench() {
         }
         return;
       }
+      if (outcome.kind === 'closed') {
+        const current = useDataStore.getState().pending.find((p) => p.id === candidate.id);
+        if (!current || current.status !== 'approved_queue' || current.needsReview || current.riskBlocked
+          || current.sentAt || current.replySentAt) {
+          setApplyStage(null);
+          pauseAssist('岗位状态已变化，保留最新记录，未按关闭结果覆盖');
+          return;
+        }
+        skipClosedJob(current, outcome.verdict);
+        return;
+      }
       if (outcome.kind === 'already_contacted' || outcome.kind === 'manual_reply' || outcome.kind === 'external') {
         const msg = outcome.kind === 'already_contacted'
           ? '此前已联系，已跳过重复首次招呼'
