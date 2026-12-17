@@ -26,7 +26,7 @@ import { listConversations, readConversation } from '@/lib/bossclaw/conversation
 import { mergeTargetLocationsWith, syncTargetLocationsOnStart } from '@/lib/bossclaw/targetLocationSync';
 import { buildDirectionPlan } from '@/lib/bossclaw/directions';
 import { createTasks } from '@/lib/bossclaw/tasks';
-import { buildStatsSnapshot, DEFAULT_STATS_RANGE, rangeText, type StatsRangeKey } from '@/lib/bossclaw/statsAggregate';
+import { buildStatsSnapshot, DEFAULT_STATS_RANGE, rangeText, type StatsAxis, type StatsCustomRange } from '@/lib/bossclaw/statsAggregate';
 import { buildDetailRows, buildSummaryRows, exportFilename, toCsv } from '@/lib/bossclaw/statsExport';
 import { buildStatsReportHtml } from '@/lib/bossclaw/statsReport';
 import {
@@ -519,6 +519,11 @@ const handlers: Record<string, Handler> = {
     if (!pid || !patch || typeof patch !== 'object') return { applied: false, message: '需要 id 与 patch' };
     const exist = useDataStore.getState().pending.find((p) => p.id === pid);
     if (!exist) return { applied: false, message: `待沟通岗位不存在：${pid}` };
+    // 关注标记只由「特别关注」与放行动作写入：通用更新不得给岗位伪造或改写 watchlistedAt，
+    // 否则外部 Agent 可以凭空制造「关注已投」。
+    if ('watchlistedAt' in patch) {
+      return { applied: false, message: '关注标记只能由「特别关注」与放行动作写入，通用更新不接受 watchlistedAt' };
+    }
     if ((patch as Partial<PendingItem>).status === 'watchlisted' || (exist.status === 'watchlisted' && ['status', 'approvedAt', 'sentAt', 'replySentAt'].some((key) => key in patch))) {
       return { applied: false, message: '关注暂存不能通过通用更新放行，请在应用内明确加入投递队列或移回待确认' };
     }
@@ -1020,14 +1025,24 @@ const handlers: Record<string, Handler> = {
     const updated: string[] = [];
     const missing: string[] = [];
     const held: string[] = [];
+    // 已投出（或发送结果待核对）的岗位不能重新批准：重新入队会对同一位 HR 再发一遍招呼语，
+    // 失败后还会留下「状态失败却带投递时间」的记录，统计页按投递时间选岗时口径自相矛盾。
+    const delivered: string[] = [];
     for (const t of targets) {
       const item = useDataStore.getState().pending.find((p) => p.id === t);
       if (!item) { missing.push(t); continue; }
       if (item.status === 'watchlisted') { held.push(t); continue; }
+      if (item.status === 'sent' || item.sentAt || item.replySentAt || item.needsReview) { delivered.push(t); continue; }
       data.updatePending(t, { status: 'approved' as PendingStatus, approvedAt: Date.now() });
       updated.push(t);
     }
-    return { applied: updated.length > 0, message: `已批准 ${updated.length} 条${held.length ? `；${held.length} 条关注暂存未放行` : ''}${missing.length ? `；缺失 ${missing.join(', ')}` : ''}`, next: { updated, missing, held } };
+    const parts = [
+      `已批准 ${updated.length} 条`,
+      held.length ? `；${held.length} 条关注暂存未放行` : '',
+      delivered.length ? `；${delivered.length} 条已投出未重新批准` : '',
+      missing.length ? `；缺失 ${missing.join(', ')}` : '',
+    ];
+    return { applied: updated.length > 0, message: parts.join(''), next: { updated, missing, held, delivered } };
   },
 
   pendingReject: ({ id, ids }) => {
@@ -1227,20 +1242,47 @@ const handlers: Record<string, Handler> = {
    * 安全边界：不落盘、不弹对话框、不改任何状态 —— 落盘必须由人工在应用内完成
    * （导出硬契约：每次导出都要用户自己选保存位置），因此这里只回传文本。
    */
-  statsExport: ({ range, kind }) => {
+  statsExport: ({ range, kind, axis, from, to }) => {
     const cfg = useSettingsStore.getState().config;
     const data = useDataStore.getState();
+    // 边界解析（外部 Agent 传进来的是裸参数）：非法输入如实拒绝，不静默换成别的口径。
+    const axRaw = axis ?? 'created';
+    if (axRaw !== 'created' && axRaw !== 'sent') {
+      return { applied: false, message: 'axis 只能是 created（按加入时间）或 sent（按投递时间）' };
+    }
+    const ax: StatsAxis = axRaw;
     const raw = String(range ?? '');
-    const rk: StatsRangeKey = raw === '30d' || raw === 'all' ? raw : DEFAULT_STATS_RANGE;
+    let scope: { range: 'today' | '7d' | '30d' | 'all'; custom?: undefined } | { range: 'custom'; custom: StatsCustomRange };
+    if (raw === 'custom') {
+      const dayMs = (v: unknown): number => {
+        const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(v ?? '').trim());
+        if (!m) return NaN;
+        const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+        // 拒绝 2026-13-45 这类会被 Date 自动进位的日期
+        return d.getFullYear() === Number(m[1]) && d.getMonth() === Number(m[2]) - 1 && d.getDate() === Number(m[3])
+          ? d.getTime()
+          : NaN;
+      };
+      const f = dayMs(from);
+      const t = dayMs(to);
+      if (!Number.isFinite(f) || !Number.isFinite(t) || f > t) {
+        return { applied: false, message: 'range=custom 需要合法的 from / to（YYYY-MM-DD，from 不晚于 to）' };
+      }
+      scope = { range: 'custom', custom: { from: f, to: t } };
+    } else {
+      scope = { range: raw === 'today' || raw === '30d' || raw === 'all' ? raw : DEFAULT_STATS_RANGE };
+    }
     const snapshot = buildStatsSnapshot({
       pending: data.pending,
       taskRuns: data.taskRuns,
       directionPlan: data.directionPlan,
       config: cfg,
-      range: rk,
+      axis: ax,
+      ...scope,
     });
     const base = {
-      range: rk,
+      range: snapshot.range.key,
+      axis: ax,
       rangeText: rangeText(snapshot),
       generatedAt: snapshot.generatedAt,
       total: snapshot.total,
@@ -1249,6 +1291,7 @@ const handlers: Record<string, Handler> = {
       waiting: snapshot.waiting,
       successRate: snapshot.successRate,
       avgScore: snapshot.avgScore,
+      untimed: snapshot.untimed,
     };
     const k = String(kind ?? 'summary');
     if (k === 'detail') {

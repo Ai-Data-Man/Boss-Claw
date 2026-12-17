@@ -137,12 +137,17 @@ function chartAxis(labels: string[], step: number): string {
     .join('')}</div>`;
 }
 
-function crossTable(rows: CrossRow[]): string {
+function crossTable(rows: CrossRow[], axis: StatsSnapshot['axis']): string {
   if (rows.length === 0) return '<div class="card-x">范围内暂无数据</div>';
+  // 按投递时间选岗时范围内岗位全部已投递：失败 / 待处理 / 成功率三列恒为 0 或 100%，不出现在报表里
+  const showOutcome = axis === 'created';
+  const head = showOutcome
+    ? '<th class="n">失败</th><th class="n">待处理</th><th class="n">成功率</th>'
+    : '';
   return `<table>
     <thead><tr>
-      <th>名称</th><th class="n">岗位数</th><th class="n">已投递</th>
-      <th class="n">失败</th><th class="n">待处理</th><th class="n">成功率</th><th class="n">平均分</th>
+      <th>名称</th><th class="n">${showOutcome ? '岗位数' : '投出岗位'}</th><th class="n">已投递</th>
+      ${head}<th class="n">平均分</th>
     </tr></thead>
     <tbody>
       ${rows
@@ -151,9 +156,7 @@ function crossTable(rows: CrossRow[]): string {
         <td>${esc(r.label)}</td>
         <td class="n">${r.total}</td>
         <td class="n">${r.sent}</td>
-        <td class="n">${r.failed}</td>
-        <td class="n">${r.waiting}</td>
-        <td class="n">${esc(formatRate(r.successRate))}</td>
+        ${showOutcome ? `<td class="n">${r.failed}</td><td class="n">${r.waiting}</td><td class="n">${esc(formatRate(r.successRate))}</td>` : ''}
         <td class="n">${esc(formatScore(r.avgScore))}</td>
       </tr>`
         )
@@ -218,7 +221,9 @@ export function buildStatsReportHtml(snapshot: StatsSnapshot, appVersion?: strin
   <header class="rh">
     <div>
       <h1 class="rh-title">数据统计报表</h1>
-      <p class="rh-sub">岗位指标按加入时间落在所选范围内统计；趋势「新增」按加入日期、「已投递」按投递成功时间归桶。</p>
+      <p class="rh-sub">${s.axis === 'sent'
+        ? '岗位指标按投递成功时间落在所选范围内统计（这段时间投出的岗位及其后续进展）；趋势「新增」按加入日期、「已投递」按投递成功时间归桶。'
+        : '岗位指标按加入时间落在所选范围内统计；趋势「新增」按加入日期、「已投递」按投递成功时间归桶。'}</p>
     </div>
     <div class="rh-meta">
       <div>时间范围 <b>${esc(rangeText(s))}</b></div>
@@ -228,20 +233,32 @@ export function buildStatsReportHtml(snapshot: StatsSnapshot, appVersion?: strin
   </header>
 
   <section class="tiles">
-    ${tile('岗位总数', String(s.total), '范围内已记录')}
-    ${tile('已投递', String(s.sent), `占全部 ${pct(s.sent, s.total)}%`)}
-    ${tile('待处理', String(s.waiting), '待确认/待投递/投递中/已打开')}
-    ${tile('失败', String(s.failed), '可重试或忽略')}
-    ${tile('跳过或忽略', String(s.skippedIgnored), '未投递岗位')}
-    ${tile('投递成功率', formatRate(s.successRate), `已投递 ${s.sent} / 失败 ${s.failed}`)}
+    ${s.axis === 'sent'
+    ? tile('投出岗位', String(s.total), '范围内投递成功')
+      + tile('已回复', String(s.funnel.replied), `占投出 ${pct(s.funnel.replied, s.total)}%`)
+      + tile('约面 / 面试 / Offer', String(s.funnel.interviewCount), '按求职进展标记')
+      + tile('关注已投', String(s.attention.delivered), '经过特别关注后投出')
+      + tile('已回复率', formatRate(s.funnel.replyRate), `已回复 ${s.funnel.replied} / 投出 ${s.total}`)
+    : tile('岗位总数', String(s.total), '范围内已记录')
+      + tile('已投递', String(s.sent), `占全部 ${pct(s.sent, s.total)}%`)
+      + tile('待处理', String(s.waiting), '待确认/待投递/投递中/已打开')
+      + tile('失败', String(s.failed), '可重试或忽略')
+      + tile('跳过或忽略', String(s.skippedIgnored), '未投递岗位')
+      + tile('投递成功率', formatRate(s.successRate), `已投递 ${s.sent} / 失败 ${s.failed}`)}
     ${tile('平均匹配分', formatScore(s.avgScore), `样本 ${s.scored} 条`)}
     ${tile('今日已投递', String(s.todaySent), `每日目标 ${s.dailyTarget}`)}
   </section>
 
   <section class="grid2">
     <div class="card">
-      <div class="card-h"><span class="card-t">岗位状态分布</span><span class="card-x">共 ${s.total} 条记录</span></div>
+      ${s.axis === 'sent'
+    ? `<div class="card-h"><span class="card-t">投出后的进展</span><span class="card-x">共 ${s.total} 个投出岗位</span></div>
+      ${hbar('已回复', s.funnel.replied, s.total, ACCENT)}
+      ${hbar('约面 / 面试 / Offer', s.funnel.interviewCount, s.total, SUCCESS)}
+      ${hbar('关注已投（投出岗位的子集）', s.attention.delivered, s.total, SCORE)}`
+    : `<div class="card-h"><span class="card-t">岗位状态分布</span><span class="card-x">共 ${s.total} 条记录</span></div>
       ${STATS_STATUS_META.map((m) => hbar(m.label, s.counts[m.key] ?? 0, s.total, m.color)).join('')}
+      ${hbar('关注已投（已投递的子集）', s.attention.delivered, s.total, ACCENT)}`}
     </div>
     <div class="card">
       <div class="card-h">
@@ -312,11 +329,11 @@ export function buildStatsReportHtml(snapshot: StatsSnapshot, appVersion?: strin
   <section class="grid2">
     <div class="card">
       <div class="card-h"><span class="card-t">平台交叉视图</span><span class="card-x">按招聘平台</span></div>
-      ${crossTable(s.platformCross)}
+      ${crossTable(s.platformCross, s.axis)}
     </div>
     <div class="card">
       <div class="card-h"><span class="card-t">方向交叉视图</span><span class="card-x">按投递方向</span></div>
-      ${crossTable(s.directionCross)}
+      ${crossTable(s.directionCross, s.axis)}
     </div>
   </section>
 

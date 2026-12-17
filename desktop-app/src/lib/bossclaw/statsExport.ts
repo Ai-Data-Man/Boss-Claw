@@ -18,9 +18,11 @@ import type { AppConfig, PendingItem, TaskRun } from './types';
 import { cleanCompanyName, cleanSalary, cleanTitle } from './jobDisplay';
 import { platformLabel } from './platforms';
 import {
+  STATS_AXIS_META,
   STATS_DECISION_META,
   STATS_STATUS_META,
   formatDateTime,
+  isItemInStatsScope,
   rangeText,
   type StatsSnapshot,
 } from './statsAggregate';
@@ -59,10 +61,10 @@ function tsOf(v: unknown): number | null {
   return Number.isFinite(n) && n > 0 ? n : null;
 }
 
-/** 岗位是否落在当前统计范围内（按加入时间，与页面口径一致） */
+/** 岗位是否落在当前统计范围内：选岗依据（加入时间 / 投递时间）与上界规则统一走 statsAggregate，
+ *  保证明细 CSV 的行数与页面、报表里的「范围内岗位数」是同一批岗位。 */
 export function isItemInRange(item: PendingItem, snapshot: StatsSnapshot): boolean {
-  const t = tsOf(item.createdAt);
-  return t !== null && t >= snapshot.windowStart;
+  return isItemInStatsScope(item, snapshot);
 }
 
 function fmtTs(v: unknown): string {
@@ -160,7 +162,9 @@ export function buildSummaryRows(
   /* ---- 元信息（数值列留空，文字信息放「名称」列，保持数值列干净可计算） ---- */
   push(rows, '元信息', '生成时间', formatDateTime(s.generatedAt), '');
   push(rows, '元信息', '时间范围', rangeText(s), '');
+  push(rows, '元信息', '选岗依据', STATS_AXIS_META[s.axis].label, '');
   push(rows, '元信息', '范围内岗位数', String(total), '');
+  if (s.untimed > 0) push(rows, '元信息', '缺投递时间的已投递记录', `${s.untimed} 条未计入`, '');
   push(rows, '元信息', '任务数', String(s.taskTotal), '');
 
   /* ---- 总览指标 ---- */
@@ -176,6 +180,10 @@ export function buildSummaryRows(
     const v = s.counts[m.key] ?? 0;
     push(rows, '岗位状态', m.label, m.hint, v, total > 0 ? v / total : '');
   });
+
+  /* ---- 特别关注（关注已投是「已投递」的子集，单列不进状态分布，避免重复计数） ---- */
+  push(rows, '特别关注', '关注暂存', '仍在特别关注暂存，不自动投递', s.attention.held, total > 0 ? s.attention.held / total : '');
+  push(rows, '特别关注', '关注已投', '经过特别关注后已投出（已投递的子集）', s.attention.delivered, total > 0 ? s.attention.delivered / total : '');
 
   /* ---- AI 匹配分析 ---- */
   (Object.keys(STATS_DECISION_META) as (keyof typeof STATS_DECISION_META)[]).forEach((k) => {
@@ -253,8 +261,9 @@ function stamp(ts: number): { date: string; time: string } {
   };
 }
 
-/** 例：BossClaw-岗位明细-近7天-20260913.csv */
+/** 例：BossClaw-岗位明细-近7天-20260913.csv；按投递时间选岗时范围段带「-按投递时间」，自定义范围为「起至止」 */
 export function exportFilename(kind: ExportKind, snapshot: StatsSnapshot, ext: 'csv' | 'pdf'): string {
   const { date } = stamp(snapshot.generatedAt);
-  return `BossClaw-${KIND_LABEL[kind]}-${snapshot.range.slug}-${date}.${ext}`;
+  const scope = `${snapshot.range.slug}${snapshot.axis === 'sent' ? '-按投递时间' : ''}`;
+  return `BossClaw-${KIND_LABEL[kind]}-${scope}-${date}.${ext}`;
 }

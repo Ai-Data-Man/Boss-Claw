@@ -14,8 +14,9 @@
 //      这里 STATUS_META 覆盖全部 PendingStatus 成员。
 //
 // 口径约定（页面/CSV/PDF/agent 四处同源，禁止各自再算一遍）：
-//   - 岗位维度指标（总数 / 状态 / 决策 / 分数 / 公司 / 城市 / 交叉视图）按**加入时间 createdAt**
-//     是否落在所选时间范围内筛选。
+//   - 岗位维度指标（总数 / 状态 / 决策 / 分数 / 公司 / 城市 / 交叉视图）按**选岗依据**（axis：
+//     加入时间 createdAt 或投递成功时间 sentAt，见 StatsAxis）是否落在所选时间范围内筛选；
+//     页面上每个计数都能经 statsBucketItems 下钻到同一批岗位（汇总数 = 明细条数）。
 //   - 趋势图「新增」按 createdAt 归桶；「已投递」按 sentAt 归桶（两者样本不受对方范围影响，
 //     因此趋势柱合计与已投递卡片可能不等 —— 这是时间序列与存量指标的固有差异，UI 已注明）。
 //   - 「今日目标」独立于时间范围，按 sentAt 统计今日已投递数；**分子分母均只计已启用平台**（口径对称）。
@@ -36,14 +37,28 @@ import { platformLabel, platformEnabled } from './platforms';
 import { effectiveDailyCap } from './safety';
 import { selectedDirectionItems } from './directions';
 import { fitLevelFromScore, type FitLevel } from './fitLevel';
-import { normalizeProgressStage } from './progressStage';
+import { normalizeProgressStage, progressStageLabel } from './progressStage';
 // 结果归因统一走 outcome 时间线（旧数据由 outcomeTimeline 用 progressStage 合成单事件）
 import { outcomeSummary } from './outcome';
 import { STATUS_COLORS } from '../../theme';
 
 /* ============================ 时间范围 ============================ */
 
-export type StatsRangeKey = '7d' | '30d' | 'all';
+/**
+ * 选岗依据：用岗位的哪个时间判断它是否落在统计范围内。
+ *   - created：加入时间（既有口径）——「这段时间采进来的那批岗位」；
+ *   - sent：投递成功时间——「这段时间投出去的岗位」。定时任务分天消费队列时，
+ *     今天投出的多是前几天采的岗位，只有这个依据能回答「今天投了多少」。
+ * 失败没有时间戳，按投递时间选岗时失败岗位不在统计内。
+ */
+export type StatsAxis = 'created' | 'sent';
+
+export const STATS_AXIS_META: Record<StatsAxis, { label: string; note: string }> = {
+  created: { label: '按加入时间', note: '统计这段时间加入的岗位及其当前状态' },
+  sent: { label: '按投递时间', note: '统计这段时间投出的岗位及其后续进展' },
+};
+
+export type StatsRangeKey = 'today' | '7d' | '30d' | 'all' | 'custom';
 
 export interface StatsRangeMeta {
   key: StatsRangeKey;
@@ -56,15 +71,64 @@ export interface StatsRangeMeta {
 }
 
 export const STATS_RANGES: readonly StatsRangeMeta[] = [
+  { key: 'today', label: '今天', slug: '今天', days: 1 },
   { key: '7d', label: '近 7 天', slug: '近7天', days: 7 },
   { key: '30d', label: '近 30 天', slug: '近30天', days: 30 },
   { key: 'all', label: '全部', slug: '全部', days: null },
+  { key: 'custom', label: '自定义', slug: '自定义', days: null },
 ] as const;
 
-export const DEFAULT_STATS_RANGE: StatsRangeKey = '7d';
+/** 默认范围（页面初始值与控制桥的兜底）；自定义范围必须显式带起止日，不做默认 */
+export const DEFAULT_STATS_RANGE: Exclude<StatsRangeKey, 'custom'> = '7d';
 
 export function statsRangeMeta(key: StatsRangeKey): StatsRangeMeta {
-  return STATS_RANGES.find((r) => r.key === key) || STATS_RANGES[0];
+  return STATS_RANGES.find((r) => r.key === key) || STATS_RANGES.find((r) => r.key === DEFAULT_STATS_RANGE) || STATS_RANGES[0];
+}
+
+/** 自定义范围的起止日（毫秒时间戳，日粒度；调用方给到当地 0 点即可，内部会再取整） */
+export interface StatsCustomRange {
+  from: number;
+  to: number;
+}
+
+export interface StatsWindow {
+  start: number;
+  end: number;
+  /** true = end 是硬上界（自定义范围）；预设范围的 end 是「现在」，不设上界 */
+  bounded: boolean;
+  meta: StatsRangeMeta;
+}
+
+/**
+ * 把范围选择解析成时间窗。纯函数、不抛错：自定义起止缺失或颠倒时，按「今天」处理，
+ * 保证任何输入都有可用窗口（控制桥的外部参数也走这里）。
+ * @param earliest 范围内最早记录的时间戳；null = 没有任何记录（「全部」退回近 7 天空窗口）
+ */
+export function resolveStatsWindow(
+  range: StatsRangeKey,
+  custom: StatsCustomRange | undefined,
+  now: number,
+  earliest: number | null
+): StatsWindow {
+  const todayStart = startOfDay(now);
+  const key = statsRangeMeta(range).key;
+  if (key === 'custom') {
+    const from = startOfDay(Number(custom?.from));
+    const to = startOfDay(Number(custom?.to));
+    if (!Number.isFinite(from) || !Number.isFinite(to) || from > to) {
+      return { start: todayStart, end: now, bounded: false, meta: { key: 'today', label: '今天', slug: '今天', days: 1 } };
+    }
+    // 结束日是今天或未来 → 截到「现在」；否则取结束日全天
+    const end = to >= todayStart ? now : to + DAY_MS - 1;
+    const text = from === to ? fmtDate(from) : `${fmtDate(from)}至${fmtDate(to)}`;
+    return { start: from, end, bounded: true, meta: { key: 'custom', label: text, slug: text, days: null } };
+  }
+  if (key === 'today') return { start: todayStart, end: now, bounded: false, meta: statsRangeMeta('today') };
+  const meta = statsRangeMeta(key);
+  if (meta.days === null) {
+    return { start: earliest !== null ? startOfDay(earliest) : startOfDay(now - 6 * DAY_MS), end: now, bounded: false, meta };
+  }
+  return { start: startOfDay(now - (meta.days - 1) * DAY_MS), end: now, bounded: false, meta };
 }
 
 /* ============================ 状态 / 决策元数据 ============================ */
@@ -135,7 +199,7 @@ export function taskStatusLabel(status: string): string {
 
 /* ============================ 快照结构 ============================ */
 
-export type TrendGranularity = 'day' | 'week' | 'month';
+export type TrendGranularity = 'hour' | 'day' | 'week' | 'month';
 
 export interface TrendBucket {
   key: string;
@@ -203,14 +267,28 @@ export const ATTRIBUTION_MIN_SAMPLE = 20;
 
 export interface StatsSnapshot {
   range: StatsRangeMeta;
+  /** 选岗依据（加入时间 / 投递成功时间） */
+  axis: StatsAxis;
   generatedAt: number;
-  /** 时间范围起止（all 时起点取最早记录） */
+  /** 时间范围起点（all 时起点取最早记录） */
   windowStart: number;
+  /** 时间范围终点；仅 bounded=true（自定义范围）时是硬上界 */
   windowEnd: number;
+  bounded: boolean;
+  /**
+   * 状态为「已投递」但没有投递成功时间的记录数。它们无法归入任何时段，
+   * 按投递时间选岗时不计入（也不按加入时间去猜）；按加入时间选岗时恒为 0。
+   */
+  untimed: number;
+  /**
+   * 特别关注：范围内仍在「关注暂存」的岗位数（held），与经过特别关注后已投出的岗位数（delivered）。
+   * delivered 依赖岗位记录上的 watchlistedAt 标记；标记引入之前放行并投出的暂存岗位没有留痕，不计入。
+   */
+  attention: { held: number; delivered: number };
   /** 范围内是否有数据（用于决定页面上是否显示空态） */
   hasData: boolean;
 
-  /** 范围内岗位数（按加入时间） */
+  /** 范围内岗位数（按 axis 指定的时间选入） */
   total: number;
   counts: Record<PendingStatus, number>;
   sent: number;
@@ -307,6 +385,7 @@ export interface StatsSnapshot {
 /* ============================ 内部工具 ============================ */
 
 const DAY_MS = 86_400_000;
+const HOUR_MS = 3_600_000;
 
 /** 非法/缺失时间戳安全归零（避免 new Date(undefined) → NaN 悄悄丢数据） */
 function safeTs(v: unknown): number | null {
@@ -344,8 +423,12 @@ function fmtDate(ts: number): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
-/** 按粒度决定趋势桶；「全部」按跨度自适应（短期内按天、中期按周、长期按月） */
+/**
+ * 按粒度决定趋势桶：「今天」与单日自定义范围按小时（单日只有一个天桶，看不出节奏）；
+ * 「全部」按跨度自适应（短期内按天、中期按周、长期按月）。
+ */
 function pickGranularity(range: StatsRangeKey, spanDays: number): TrendGranularity {
+  if ((range === 'today' || range === 'custom') && spanDays <= 1) return 'hour';
   if (range === '7d' || range === '30d') return 'day';
   if (spanDays <= 14) return 'day';
   if (spanDays <= 120) return 'week';
@@ -356,6 +439,17 @@ interface Bucket { key: string; label: string; fullLabel: string; start: number 
 
 function buildBuckets(gran: TrendGranularity, windowStart: number, windowEnd: number): Bucket[] {
   const out: Bucket[] = [];
+  if (gran === 'hour') {
+    // 只建到 windowEnd 所在的小时：看「今天」时不会出现一排还没发生的空桶
+    const base = startOfDay(windowStart);
+    const lastHour = Math.floor((windowEnd - base) / HOUR_MS);
+    for (let h = 0; h <= lastHour; h += 1) {
+      const cur = base + h * HOUR_MS;
+      const hour = new Date(cur).getHours();
+      out.push({ key: `h${cur}`, label: `${hour}:00`, fullLabel: `${fmtDate(cur)} ${hour}:00`, start: cur });
+    }
+    return out;
+  }
   if (gran === 'day') {
     let cur = startOfDay(windowStart);
     const last = startOfDay(windowEnd);
@@ -400,7 +494,8 @@ function bucketIndexOf(ts: number, gran: TrendGranularity, buckets: Bucket[]): n
   if (buckets.length === 0) return -1;
   const base = buckets[0].start;
   let idx: number;
-  if (gran === 'day') idx = Math.round((startOfDay(ts) - base) / DAY_MS);
+  if (gran === 'hour') idx = Math.floor((ts - base) / HOUR_MS);
+  else if (gran === 'day') idx = Math.round((startOfDay(ts) - base) / DAY_MS);
   else if (gran === 'week') idx = Math.round((mondayOf(ts) - base) / (7 * DAY_MS));
   else {
     const a = new Date(base);
@@ -524,33 +619,69 @@ function toCrossRows(acc: Map<string, CrossAcc>): CrossRow[] {
 
 /* ============================ 主入口 ============================ */
 
-export interface BuildStatsInput {
+interface StatsInputBase {
   pending: PendingItem[];
   taskRuns: TaskRun[];
   directionPlan: DirectionPlan | null;
   config: AppConfig | null | undefined;
-  range: StatsRangeKey;
+  /** 选岗依据；缺省按加入时间（既有口径） */
+  axis?: StatsAxis;
   /** 可注入的「现在」（便于测试与报表对齐） */
   now?: number;
 }
 
+/** range='custom' 必须带起止日：用可辨识联合让「选了自定义却没有日期」在类型上写不出来 */
+export type BuildStatsInput = StatsInputBase &
+  ({ range: 'today' | '7d' | '30d' | 'all'; custom?: undefined } | { range: 'custom'; custom: StatsCustomRange });
+
+/** 岗位的「选岗时间」：按 axis 取加入时间或投递成功时间；缺失返回 null */
+/** 按投递时间选岗时要求当前状态确为「已投递」：岗位被重新入队后失败会残留 sentAt，
+ *  那种记录不算「投出岗位」，否则卡片、状态汇总、交叉表会对不上。 */
+export function statsMemberTime(item: PendingItem, axis: StatsAxis): number | null {
+  return axis === 'sent' ? (item.status === 'sent' ? safeTs(item.sentAt) : null) : safeTs(item.createdAt);
+}
+
+/** 状态归一：未知状态（脏数据 / 外部注入）按「待确认」计。聚合循环与下钻桶共用，两边不会分叉。 */
+export function statsStatusOf(item: PendingItem): PendingStatus {
+  return STATS_STATUS_META.some((m) => m.key === item.status) ? item.status : 'pending';
+}
+
+export type StatsScoreBand = 'high' | 'mid' | 'low' | 'none';
+
+/** 匹配分数分档：没有分析、没有有效分数或负分都归「未分析」；70 / 40 为界。聚合与下钻共用。 */
+export function statsScoreBandOf(item: PendingItem): StatsScoreBand {
+  const s = item.analysis?.score;
+  if (!item.analysis || typeof s !== 'number' || !Number.isFinite(s) || s < 0) return 'none';
+  return s >= 70 ? 'high' : s >= 40 ? 'mid' : 'low';
+}
+
+/** 适配档位：有 fitLevel 优先，缺失时由有效分数（≥0）反推。聚合与下钻共用。 */
+export function statsFitOf(item: PendingItem): FitLevel | null {
+  if (!item.analysis) return null;
+  const s = item.analysis.score;
+  return item.analysis.fitLevel || (typeof s === 'number' && Number.isFinite(s) && s >= 0 ? fitLevelFromScore(s) : null) || null;
+}
+
+/** 岗位是否落在快照的统计范围内（页面、CSV 明细、报表共用这一个判定） */
+export function isItemInStatsScope(
+  item: PendingItem,
+  snapshot: Pick<StatsSnapshot, 'axis' | 'windowStart' | 'windowEnd' | 'bounded'>
+): boolean {
+  const t = statsMemberTime(item, snapshot.axis);
+  return t !== null && t >= snapshot.windowStart && (!snapshot.bounded || t <= snapshot.windowEnd);
+}
+
 export function buildStatsSnapshot(input: BuildStatsInput): StatsSnapshot {
   const now = input.now ?? Date.now();
-  const range = statsRangeMeta(input.range);
+  const axis: StatsAxis = input.axis === 'sent' ? 'sent' : 'created';
   const pending = Array.isArray(input.pending) ? input.pending : [];
   const taskRuns = Array.isArray(input.taskRuns) ? input.taskRuns : [];
   const todayStart = startOfDay(now);
 
-  /* ---- 时间窗口：all 以最早记录为起点，无记录则退回近 7 天 ---- */
-  const createdTimes = pending.map((p) => safeTs(p.createdAt)).filter((v): v is number => v !== null);
-  const earliest = createdTimes.length ? Math.min(...createdTimes) : null;
-  const windowEnd = now;
-  let windowStart: number;
-  if (range.days === null) {
-    windowStart = earliest !== null ? startOfDay(earliest) : startOfDay(now - 6 * DAY_MS);
-  } else {
-    windowStart = startOfDay(now - (range.days - 1) * DAY_MS);
-  }
+  /* ---- 时间窗口：「全部」以最早记录为起点（按选岗依据取时间），无记录则退回近 7 天 ---- */
+  const memberTimes = pending.map((p) => statsMemberTime(p, axis)).filter((v): v is number => v !== null);
+  const earliest = memberTimes.length ? Math.min(...memberTimes) : null;
+  const { start: windowStart, end: windowEnd, bounded, meta: range } = resolveStatsWindow(input.range, input.custom, now, earliest);
 
   const spanDays = Math.max(1, Math.round((startOfDay(windowEnd) - windowStart) / DAY_MS) + 1);
   const trendGranularity = pickGranularity(range.key, spanDays);
@@ -573,6 +704,9 @@ export function buildStatsSnapshot(input: BuildStatsInput): StatsSnapshot {
 
   let total = 0;
   let analyzed = 0;
+  // 特别关注：仍在暂存 / 经过暂存后已投出（后者靠 watchlistedAt 标记，放行时不清）
+  let attentionHeld = 0;
+  let attentionDelivered = 0;
   // 漏斗末环「已回复」计数：见下方 PendingItem.replySentAt 判定处。
   let replied = 0;
   // 漏斗「面试」与进展分布：progressStage 是唯一来源，旧数据无该字段归入 unknown。
@@ -607,7 +741,10 @@ export function buildStatsSnapshot(input: BuildStatsInput): StatsSnapshot {
 
   for (const p of pending) {
     const created = safeTs(p.createdAt);
-    const inScope = created !== null && created >= windowStart;
+    const sentAt = safeTs(p.sentAt);
+    // 选岗判定与 isItemInStatsScope 同口径：预设范围不设上界（既有行为），自定义范围以结束日为硬上界
+    const memberTs = axis === 'sent' ? sentAt : created;
+    const inScope = memberTs !== null && memberTs >= windowStart && (!bounded || memberTs <= windowEnd);
 
     // 趋势「新增」：按加入时间归桶（全量，受桶窗口约束）
     if (created !== null) {
@@ -615,7 +752,6 @@ export function buildStatsSnapshot(input: BuildStatsInput): StatsSnapshot {
       if (i >= 0) trendAdded[i] += 1;
     }
     // 趋势「已投递」：按真实投递成功时间归桶（修复原 createdAt 冒充问题）
-    const sentAt = safeTs(p.sentAt);
     if (sentAt !== null) {
       const i = bucketIndexOf(sentAt, trendGranularity, buckets);
       if (i >= 0) trendSent[i] += 1;
@@ -634,8 +770,10 @@ export function buildStatsSnapshot(input: BuildStatsInput): StatsSnapshot {
     if (!inScope) continue;
 
     total += 1;
-    const st = (counts[p.status] !== undefined ? p.status : 'pending') as PendingStatus;
+    const st = statsStatusOf(p);
     counts[st] += 1;
+    if (st === 'watchlisted') attentionHeld += 1;
+    if (st === 'sent' && p.watchlistedAt) attentionDelivered += 1;
     // 已回复（漏斗最后一环）：HR 来消息后 AI 跟聊回复成功即有 replySentAt。
     // 该条 status 仍为 'sent'，故 replied ⊆ sent，天然构成漏斗而不重复计数。
     if (p.replySentAt) replied += 1;
@@ -652,18 +790,18 @@ export function buildStatsSnapshot(input: BuildStatsInput): StatsSnapshot {
 
     if (p.analysis) {
       analyzed += 1;
-      const s = typeof p.analysis.score === 'number' && Number.isFinite(p.analysis.score) ? p.analysis.score : -1;
-      if (s < 0) scoreNone += 1;
+      // 分档与适配档位都走共享函数：页面上的汇总数与下钻明细条数不可能分叉
+      const band = statsScoreBandOf(p);
+      if (band === 'none') scoreNone += 1;
       else {
         scored += 1;
-        scoreSum += s;
-        if (s >= 70) scoreHigh += 1;
-        else if (s >= 40) scoreMid += 1;
+        scoreSum += score ?? 0;
+        if (band === 'high') scoreHigh += 1;
+        else if (band === 'mid') scoreMid += 1;
         else scoreLow += 1;
       }
 
-      // 适配档位统计（有 fitLevel 优先，缺失时由有效 score 反推）
-      const fit = p.analysis.fitLevel || (s >= 0 ? fitLevelFromScore(s) : null);
+      const fit = statsFitOf(p);
       if (fit && fitLevels[fit] !== undefined) {
         fitLevels[fit] += 1;
       }
@@ -714,9 +852,9 @@ export function buildStatsSnapshot(input: BuildStatsInput): StatsSnapshot {
     const pf = (p.job?.platform || 'boss') as JobPlatform;
     const pfAcc = platformAcc.get(pf) || { label: platformLabel(pf), total: 0, sent: 0, failed: 0, waiting: 0, scoreSum: 0, analyzed: 0 };
     pfAcc.total += 1;
-    if (p.status === 'sent') pfAcc.sent += 1;
-    else if (p.status === 'failed') pfAcc.failed += 1;
-    else if (WAITING_STATUSES.includes(p.status)) pfAcc.waiting += 1;
+    if (st === 'sent') pfAcc.sent += 1;
+    else if (st === 'failed') pfAcc.failed += 1;
+    else if (WAITING_STATUSES.includes(st)) pfAcc.waiting += 1;
     // L-21：与 dimensionAvg 口径对齐（要求 v>=0）—— 原实现只用 `score !== null`，负分也被计入均分
     if (score !== null && score >= 0) { pfAcc.scoreSum += score; pfAcc.analyzed += 1; }
     platformAcc.set(pf, pfAcc);
@@ -724,9 +862,9 @@ export function buildStatsSnapshot(input: BuildStatsInput): StatsSnapshot {
     const dirKey = p.runId ? runDirection.get(String(p.runId)) || '未归属方向' : '未归属方向';
     const dirAcc = directionAcc.get(dirKey) || { label: dirKey, total: 0, sent: 0, failed: 0, waiting: 0, scoreSum: 0, analyzed: 0 };
     dirAcc.total += 1;
-    if (p.status === 'sent') dirAcc.sent += 1;
-    else if (p.status === 'failed') dirAcc.failed += 1;
-    else if (WAITING_STATUSES.includes(p.status)) dirAcc.waiting += 1;
+    if (st === 'sent') dirAcc.sent += 1;
+    else if (st === 'failed') dirAcc.failed += 1;
+    else if (WAITING_STATUSES.includes(st)) dirAcc.waiting += 1;
     // L-21：同上游口径（v>=0）保持一致
     if (score !== null && score >= 0) { dirAcc.scoreSum += score; dirAcc.analyzed += 1; }
     directionAcc.set(dirKey, dirAcc);
@@ -734,7 +872,7 @@ export function buildStatsSnapshot(input: BuildStatsInput): StatsSnapshot {
     // ---- 投递归因：只统计真正投出去（status=sent）的岗位 ----
     // 结果一律从 outcome 时间线读（旧数据由 outcomeSummary → outcomeTimeline 用 progressStage 兜底），
     // 不在这里另算一套「有没有回复」的判定 —— 那会和统计页其它口径分叉。
-    if (p.status === 'sent') {
+    if (st === 'sent') {
       const res = outcomeSummary(p);
       const bump = (acc: Map<string, AttrAcc>, key: string, label: string) => {
         const cur = acc.get(key) || { label, sent: 0, replied: 0, interview: 0, offer: 0, rejected: 0 };
@@ -745,7 +883,7 @@ export function buildStatsSnapshot(input: BuildStatsInput): StatsSnapshot {
         if (res.rejected) cur.rejected += 1;
         acc.set(key, cur);
       };
-      const fitKey = p.analysis?.fitLevel || (score !== null && score >= 0 ? fitLevelFromScore(score) : null);
+      const fitKey = statsFitOf(p);
       if (fitKey) {
         const meta = STATS_FIT_LEVEL_META.find((m) => m.key === fitKey);
         bump(fitAttrAcc, fitKey, meta?.label || fitKey);
@@ -783,11 +921,19 @@ export function buildStatsSnapshot(input: BuildStatsInput): StatsSnapshot {
   // 与上面的 todaySent 同源：分母只累加**已启用**平台，分子亦然（见 todaySent 处注释）。
   const dailyTarget = Math.max(1, effectiveDailyCap(cfgForStats));
 
+  // 已投递却没有投递成功时间的记录：按投递时间选岗时它们进不了任何时段，单独计数并如实提示
+  const untimed =
+    axis === 'sent' ? pending.filter((p) => p.status === 'sent' && safeTs(p.sentAt) === null).length : 0;
+
   const snapshot: StatsSnapshot = {
     range,
+    axis,
     generatedAt: now,
     windowStart,
     windowEnd,
+    bounded,
+    untimed,
+    attention: { held: attentionHeld, delivered: attentionDelivered },
     hasData: pending.length > 0 || taskRuns.length > 0,
 
     total,
@@ -876,22 +1022,30 @@ export function buildStatsSnapshot(input: BuildStatsInput): StatsSnapshot {
     })),
     trendGranularity,
 
-    notes: buildNotes(range, trendGranularity),
+    notes: buildNotes(range, trendGranularity, axis, untimed),
   };
 
   return snapshot;
 }
 
-function buildNotes(range: StatsRangeMeta, gran: TrendGranularity): string[] {
-  const granText = gran === 'day' ? '按天' : gran === 'week' ? '按周' : '按月';
+function buildNotes(range: StatsRangeMeta, gran: TrendGranularity, axis: StatsAxis, untimed: number): string[] {
+  const granText = gran === 'hour' ? '按小时' : gran === 'day' ? '按天' : gran === 'week' ? '按周' : '按月';
+  const axisName = axis === 'sent' ? '投递成功时间' : '加入时间';
   return [
-    `岗位指标按「加入时间」落在「${range.label}」范围内统计。`,
+    `岗位指标按「${axisName}」落在「${range.label}」范围内统计。`,
     `趋势${granText}归桶：「新增」按加入日期、「已投递」按投递成功时间，两者归桶依据不同。`,
     '「今日目标」按投递成功时间统计今日已投递数，与每日投递上限同口径，不随时间范围变化。',
     '平均匹配分只统计已有 AI 分数的岗位，未分析岗位不计入分母。',
     '投递漏斗「已回复」按 AI 跟聊回复成功时间（replySentAt）计数，已回复条目仍属「已投递」；',
     '「面试」按求职进展（progressStage）为已约面 / 已面试 / 已获 Offer 的岗位数统计；进展缺失的旧数据归「未标记」。',
     `投递归因只统计「已投递」岗位，回复率 = 收到 HR 任何回复（含拒绝）/ 已投递；样本少于 ${ATTRIBUTION_MIN_SAMPLE} 条的分组仅供参考。`,
+    '「关注暂存」= 范围内仍在特别关注暂存的岗位；「关注已投」= 经过特别关注后已投出的岗位（放行后保留标记；标记引入之前放行投出的历史岗位不计入）。',
+    ...(axis === 'sent'
+      ? [
+          '按投递成功时间选岗时，范围内岗位全部为「已投递」；失败岗位没有投递时间记录，不在本视图统计。',
+          ...(untimed > 0 ? [`${untimed} 条「已投递」记录缺少投递成功时间，无法归入任何时段，未计入本视图。`] : []),
+        ]
+      : []),
   ];
 }
 
@@ -931,9 +1085,112 @@ export function formatDateTime(ts: number): string {
 }
 
 export function rangeText(snapshot: StatsSnapshot): string {
-  if (snapshot.range.days === null) {
+  // 按投递时间选岗时带上依据，避免「今天」被读成「今天加入的岗位」
+  const head = snapshot.axis === 'sent' ? '按投递时间 ' : '';
+  if (snapshot.range.key === 'all') {
     const hasAny = snapshot.total > 0 || snapshot.trend.some((b) => b.added > 0 || b.sent > 0);
-    return hasAny ? `全部（${fmtDate(snapshot.windowStart)} 起）` : '全部';
+    return hasAny ? `${head}全部（${fmtDate(snapshot.windowStart)} 起）` : `${head}全部`;
   }
-  return `${fmtDate(snapshot.windowStart)} ~ ${fmtDate(snapshot.windowEnd)}`;
+  if (snapshot.range.key === 'today') return `${head}今天（${fmtDate(snapshot.windowStart)}）`;
+  if (snapshot.range.key === 'custom') return `${head}${snapshot.range.label}`;
+  return `${head}${fmtDate(snapshot.windowStart)} ~ ${fmtDate(snapshot.windowEnd)}`;
+}
+
+/* ============================ 下钻：从计数到岗位明细 ============================ */
+
+/**
+ * 页面上每一个「岗位计数」对应一个桶。桶在这里定义成数据，页面只传引用，
+ * 明细列表（statsBucketItems）与汇总数字出自同一套判定 —— 回归据此断言「汇总数 = 明细条数」。
+ * 新增桶时同步补 statsBucketTitle 与 statsBucketItems 的分支。
+ */
+export type StatsBucketRef =
+  | { kind: 'all' }
+  | { kind: 'status'; status: PendingStatus }
+  | { kind: 'waiting' }
+  | { kind: 'skippedIgnored' }
+  | { kind: 'attention'; key: 'held' | 'delivered' }
+  | { kind: 'funnel'; key: 'replied' | 'interview' }
+  | { kind: 'decision'; key: Decision }
+  | { kind: 'scoreBand'; key: 'high' | 'mid' | 'low' | 'none' }
+  | { kind: 'fit'; key: FitLevel }
+  | { kind: 'progress'; key: ProgressStage | 'unknown' }
+  | { kind: 'platform'; key: JobPlatform }
+  | { kind: 'direction'; key: string }
+  | { kind: 'company'; key: string }
+  | { kind: 'city'; key: string }
+  | { kind: 'attrFit'; key: string }
+  | { kind: 'attrPlatform'; key: string };
+
+const SCORE_BAND_LABEL: Record<'high' | 'mid' | 'low' | 'none', string> = {
+  high: '高（70 及以上）',
+  mid: '中（40-69）',
+  low: '低（40 以下）',
+  none: '未分析',
+};
+
+/** 桶的展示名（抽屉标题用）：「已投递」「按平台：BOSS直聘」这类 */
+export function statsBucketTitle(ref: StatsBucketRef): string {
+  switch (ref.kind) {
+    case 'all': return '范围内全部岗位';
+    case 'status': return STATS_STATUS_META.find((m) => m.key === ref.status)?.label || ref.status;
+    case 'waiting': return '待处理';
+    case 'skippedIgnored': return '跳过 / 忽略';
+    case 'attention': return ref.key === 'held' ? '关注暂存' : '关注已投';
+    case 'funnel': return ref.key === 'replied' ? '已回复' : '约面 / 面试 / Offer';
+    case 'decision': return STATS_DECISION_META[ref.key]?.label || ref.key;
+    case 'scoreBand': return `匹配分 ${SCORE_BAND_LABEL[ref.key]}`;
+    case 'fit': return STATS_FIT_LEVEL_META.find((m) => m.key === ref.key)?.label || ref.key;
+    case 'progress': return ref.key === 'unknown' ? '未标记进展' : `进展：${progressStageLabel(ref.key)}`;
+    case 'platform': return `平台：${platformLabel(ref.key)}`;
+    case 'direction': return `方向：${ref.key}`;
+    case 'company': return `公司：${ref.key}`;
+    case 'city': return `城市：${ref.key}`;
+    case 'attrFit': return `已投递 · ${STATS_FIT_LEVEL_META.find((m) => m.key === ref.key)?.label || ref.key}`;
+    case 'attrPlatform': return `已投递 · ${platformLabel(ref.key as JobPlatform)}`;
+  }
+}
+
+/** 与聚合循环逐条对应：这里的每个判定都必须能在 buildStatsSnapshot 的累加处找到同款 */
+export function statsBucketItems(
+  pending: PendingItem[],
+  snapshot: StatsSnapshot,
+  taskRuns: TaskRun[],
+  ref: StatsBucketRef
+): PendingItem[] {
+  const inScope = pending.filter((p) => isItemInStatsScope(p, snapshot));
+  // runId → 方向名（与聚合循环同口径：缺失归「未归属方向」）
+  const runDirection = new Map<string, string>();
+  taskRuns.forEach((r) => {
+    if (r?.id) runDirection.set(String(r.id), String(r.directionName || '').trim() || '未归属方向');
+  });
+  const isInterview = (p: PendingItem): boolean => {
+    const stage = normalizeProgressStage(p.progressStage);
+    return stage === 'interview_scheduled' || stage === 'interviewed' || stage === 'offer';
+  };
+  switch (ref.kind) {
+    case 'all': return inScope;
+    case 'status': return inScope.filter((p) => statsStatusOf(p) === ref.status);
+    case 'waiting': return inScope.filter((p) => WAITING_STATUSES.includes(statsStatusOf(p)));
+    case 'skippedIgnored': return inScope.filter((p) => ['skipped', 'ignored'].includes(statsStatusOf(p)));
+    case 'attention':
+      return ref.key === 'held'
+        ? inScope.filter((p) => statsStatusOf(p) === 'watchlisted')
+        : inScope.filter((p) => statsStatusOf(p) === 'sent' && Boolean(p.watchlistedAt));
+    case 'funnel':
+      return ref.key === 'replied' ? inScope.filter((p) => Boolean(p.replySentAt)) : inScope.filter(isInterview);
+    case 'decision': return inScope.filter((p) => p.analysis?.decision === ref.key);
+    case 'scoreBand': return inScope.filter((p) => statsScoreBandOf(p) === ref.key);
+    case 'fit': return inScope.filter((p) => statsFitOf(p) === ref.key);
+    case 'progress':
+      return ref.key === 'unknown'
+        ? inScope.filter((p) => !normalizeProgressStage(p.progressStage))
+        : inScope.filter((p) => normalizeProgressStage(p.progressStage) === ref.key);
+    case 'platform': return inScope.filter((p) => (p.job?.platform || 'boss') === ref.key);
+    case 'direction':
+      return inScope.filter((p) => (p.runId ? runDirection.get(String(p.runId)) || '未归属方向' : '未归属方向') === ref.key);
+    case 'company': return inScope.filter((p) => cleanCompanyName(p.job?.company) === ref.key);
+    case 'city': return inScope.filter((p) => String(p.job?.location || '').trim() === ref.key);
+    case 'attrFit': return inScope.filter((p) => statsStatusOf(p) === 'sent' && statsFitOf(p) === ref.key);
+    case 'attrPlatform': return inScope.filter((p) => statsStatusOf(p) === 'sent' && (p.job?.platform || 'boss') === ref.key);
+  }
 }

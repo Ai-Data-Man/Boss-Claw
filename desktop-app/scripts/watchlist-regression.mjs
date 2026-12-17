@@ -186,6 +186,70 @@ export { buildStatsSnapshot } from './src/lib/bossclaw/statsAggregate';
       assert.equal(current('release').status, 'approved_queue');
       assert.equal(sends.length, 0);
     });
+    await test('关注标记：暂存时写入、放行后保留，统计据此区分关注暂存与关注已投', async () => {
+      await reset([item('mark', 'pending'), item('plain', 'pending')]);
+      D.getState().watchlistPending('mark');
+      const markedAt = current('mark').watchlistedAt;
+      assert.equal(typeof markedAt, 'number', '暂存时应写入 watchlistedAt');
+      const held = M.buildStatsSnapshot({ pending: D.getState().pending, taskRuns: [], directionPlan: null, config: null, range: 'all' });
+      assert.equal(held.attention.held, 1, '仍在暂存 → 关注暂存 1');
+      now += 60_000;
+      D.getState().releaseWatchlisted('mark', 'approved_queue');
+      assert.equal(current('mark').watchlistedAt, markedAt, '放行后标记保留且不被改写');
+      D.getState().updatePending('mark', { status: 'sent', sentAt: now });
+      D.getState().updatePending('plain', { status: 'sent', sentAt: now });
+      const delivered = M.buildStatsSnapshot({ pending: D.getState().pending, taskRuns: [], directionPlan: null, config: null, range: 'all' });
+      assert.equal(delivered.attention.delivered, 1, '经过暂存后投出 → 关注已投 1（未经暂存的不计）');
+      assert.equal(delivered.attention.held, 0);
+    });
+    await test('控制桥 statsExport 支持今天 / 自定义范围与按投递时间选岗，非法日期如实拒绝', async () => {
+      const DAY = 86_400_000;
+      await reset([
+        item('late', 'sent', { createdAt: now - 2 * DAY, sentAt: now - 60_000 }),
+        item('old', 'sent', { createdAt: now - 2 * DAY, sentAt: now - 5 * DAY }),
+        item('fresh', 'pending', { createdAt: now - 60_000 }),
+      ]);
+      const bySent = await dispatch('statsExport', { range: 'today', axis: 'sent', kind: 'summary' });
+      assert.equal(bySent.applied, true);
+      assert.equal(bySent.next.axis, 'sent');
+      assert.equal(bySent.next.total, 1, '按投递时间：今天只含今天投出的（前天采的那个）');
+      const byCreated = await dispatch('statsExport', { range: 'today', kind: 'summary' });
+      assert.equal(byCreated.next.total, 1, '按加入时间：今天只含今天加入的待确认岗位');
+      const fmt = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      const from = fmt(new Date(now - 6 * DAY));
+      const to = fmt(new Date(now));
+      const custom = await dispatch('statsExport', { range: 'custom', axis: 'sent', from, to, kind: 'detail' });
+      assert.equal(custom.applied, true);
+      assert.equal(custom.next.total, 2, '自定义近 6 天·按投递时间：两次投递都在范围内');
+      assert.equal(custom.next.filename.includes('按投递时间'), true, '文件名带选岗依据');
+      assert.equal((await dispatch('statsExport', { range: 'custom', from: '2026-13-45', to })).applied, false, '不存在的日期被拒绝');
+      assert.equal((await dispatch('statsExport', { range: 'custom', from: to, to: from })).applied, false, '起止颠倒被拒绝');
+      assert.equal((await dispatch('statsExport', { range: 'custom', axis: 'sent' })).applied, false, '自定义缺日期被拒绝');
+      assert.equal((await dispatch('statsExport', { range: '7d', axis: 'bogus' })).applied, false, '非法选岗依据如实拒绝，不静默回落');
+    });
+    await test('标记引入前就在暂存区的岗位：放行时补记，投出后计入关注已投', async () => {
+      await reset([item('legacy', 'watchlisted')]);
+      assert.equal(current('legacy').watchlistedAt, undefined, '升级前已在暂存，无标记');
+      assert.equal(D.getState().releaseWatchlisted('legacy', 'approved_queue').ok, true);
+      assert.equal(typeof current('legacy').watchlistedAt, 'number', '放行时补记标记');
+      D.getState().updatePending('legacy', { status: 'sent', sentAt: now });
+      const snap = M.buildStatsSnapshot({ pending: D.getState().pending, taskRuns: [], directionPlan: null, config: null, range: 'all' });
+      assert.equal(snap.attention.delivered, 1);
+    });
+    await test('关注标记与已投出岗位受控制桥守卫：不能伪造关注已投，不能把已投出岗位重新批准', async () => {
+      await reset([item('done', 'sent', { sentAt: now - 1000 }), item('todo', 'pending')]);
+      const forge = await dispatch('dataPendingUpdate', { id: 'done', patch: { watchlistedAt: now - 5000 } });
+      assert.equal(forge.applied, false, '通用更新不能写入关注标记');
+      assert.equal(current('done').watchlistedAt, undefined);
+      const again = await dispatch('pendingApprove', { id: 'done' });
+      assert.equal(again.applied, false, '已投出岗位不能重新批准');
+      assert.equal(current('done').status, 'sent', '状态不变，不会对同一位 HR 再发一遍');
+      assert.deepEqual(again.next.delivered, ['done']);
+      const normal = await dispatch('pendingApprove', { id: 'todo' });
+      assert.equal(normal.applied, true, '普通待确认岗位照常批准');
+      const bySent = await dispatch('statsExport', { range: 'all', axis: 'sent', kind: 'summary' });
+      assert.equal(bySent.next.total, 1, '按投递时间：只有真正已投出的那一个');
+    });
     await test('重复采集不复制或放行暂存岗位', async () => {
       const saved = item('duplicate', 'watchlisted');
       await reset([saved]);

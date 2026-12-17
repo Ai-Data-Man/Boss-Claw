@@ -28,7 +28,8 @@
 //   - 公司 Top / 城市 Top / 任务概览 / 状态汇总
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Button, Card, Dropdown, Progress, Segmented, Space, Tag, Tooltip, Typography, message } from 'antd';
+import { Button, Card, DatePicker, Dropdown, Progress, Segmented, Space, Tag, Tooltip, Typography, message } from 'antd';
+import dayjs from 'dayjs';
 import {
   AimOutlined,
   AlertOutlined,
@@ -40,6 +41,7 @@ import {
   DownloadOutlined,
   EnvironmentOutlined,
   FlagOutlined,
+  MessageOutlined,
   QuestionCircleOutlined,
   RiseOutlined,
   RocketOutlined,
@@ -53,7 +55,9 @@ import { useSettingsStore } from '@/store/useSettingsStore';
 import { useAppStore } from '@/store/useAppStore';
 import { electronApi } from '@/lib/electronApi';
 import {
+  DEFAULT_STATS_RANGE,
   MATCH_SCORE_COLOR,
+  STATS_AXIS_META,
   STATS_DIMENSION_META,
   STATS_FIT_LEVEL_META,
   STATS_RANGES,
@@ -63,12 +67,21 @@ import {
   formatScore,
   pct,
   rangeText,
+  statsBucketItems,
+  statsBucketTitle,
+  statsMemberTime,
   type AttributionRow,
+  type BuildStatsInput,
   type CrossRow,
+  type StatsAxis,
+  type StatsBucketRef,
+  type StatsCustomRange,
   type StatsRangeKey,
   type StatsSnapshot,
   type TrendBucket,
 } from '@/lib/bossclaw/statsAggregate';
+import StatsDrillDrawer from '@/components/StatsDrillDrawer';
+import type { JobPlatform } from '@/lib/bossclaw/types';
 import { buildDetailRows, buildSummaryRows, exportFilename, toCsv, type ExportKind } from '@/lib/bossclaw/statsExport';
 import { buildStatsReportHtml } from '@/lib/bossclaw/statsReport';
 import { PROGRESS_STAGE_META } from '@/lib/bossclaw/progressStage';
@@ -97,16 +110,27 @@ function HBar({
   total,
   color,
   hint,
+  onClick,
 }: {
   label: string;
   value: number;
   total: number;
   color: string;
   hint?: string;
+  /** 传入即可点击：下钻查看这根条背后的岗位明细 */
+  onClick?: () => void;
 }) {
   const percent = pct(value, total);
+  const drillTitle = onClick ? `点击查看明细` : undefined;
   return (
-    <div className="hbar">
+    <div
+      className={`hbar${onClick ? ' hbar--link' : ''}`}
+      role={onClick ? 'button' : undefined}
+      tabIndex={onClick ? 0 : undefined}
+      title={drillTitle}
+      onClick={onClick}
+      onKeyDown={(e) => { if (onClick && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); onClick(); } }}
+    >
       <div className="hbar-head">
         <span className="hbar-label" title={hint}>{label}</span>
         <span className="hbar-value">
@@ -173,13 +197,21 @@ function InsightTags({
   );
 }
 
-function TopList({ items, icon }: { items: [string, number][]; icon: React.ReactNode }) {
+function TopList({ items, icon, onPick }: { items: [string, number][]; icon: React.ReactNode; onPick?: (name: string) => void }) {
   if (items.length === 0) return <Text type="secondary" style={{ fontSize: 12 }}>范围内暂无数据</Text>;
   const max = items[0][1] || 1;
   return (
     <div className="top-list">
       {items.map(([name, n], i) => (
-        <div className="top-item" key={name}>
+        <div
+          className={`top-item${onPick ? ' top-item--link' : ''}`}
+          key={name}
+          role={onPick ? 'button' : undefined}
+          tabIndex={onPick ? 0 : undefined}
+          title={onPick ? '点击查看明细' : undefined}
+          onClick={() => onPick?.(name)}
+          onKeyDown={(e) => { if (onPick && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); onPick(name); } }}
+        >
           <span className="top-rank">{icon}</span>
           <span className="top-name" title={name}>{name}</span>
           <span className="top-count">{n}</span>
@@ -190,6 +222,15 @@ function TopList({ items, icon }: { items: [string, number][]; icon: React.React
       ))}
     </div>
   );
+}
+
+/** 可下钻元素的键盘路径：焦点在带下钻样式的行上时，Enter / 空格等同点击（事件委托，不必逐行写 onKeyDown） */
+function drillKeyActivate(e: React.KeyboardEvent) {
+  if (e.key !== 'Enter' && e.key !== ' ') return;
+  const el = (e.target as HTMLElement).closest<HTMLElement>('.summary-row--link, tr.stats-row--link');
+  if (!el) return;
+  e.preventDefault();
+  el.click();
 }
 
 /** 轴标签抽样步长：桶多时避免标签糊成一团 */
@@ -270,31 +311,39 @@ function ScoreTrend({ buckets }: { buckets: TrendBucket[] }) {
   );
 }
 
-function CrossTable({ rows }: { rows: CrossRow[] }) {
+function CrossTable({ rows, axis, onRow }: { rows: CrossRow[]; axis: StatsAxis; onRow?: (r: CrossRow) => void }) {
   if (rows.length === 0) return <Text type="secondary" style={{ fontSize: 12 }}>范围内暂无数据</Text>;
+  // 按投递时间选岗时范围内岗位全部是「已投递」：失败 / 待处理 / 成功率三列恒为 0 或 100%，没有信息量，不展示
+  const showOutcome = axis === 'created';
   return (
     <div className="stats-table-wrap">
       <table className="stats-table">
         <thead>
           <tr>
             <th>名称</th>
-            <th className="num">岗位数</th>
+            <th className="num">{showOutcome ? '岗位数' : '投出岗位'}</th>
             <th className="num">已投递</th>
-            <th className="num">失败</th>
-            <th className="num">待处理</th>
-            <th className="num">成功率</th>
+            {showOutcome && <th className="num">失败</th>}
+            {showOutcome && <th className="num">待处理</th>}
+            {showOutcome && <th className="num">成功率</th>}
             <th className="num">平均分</th>
           </tr>
         </thead>
-        <tbody>
+        <tbody onKeyDown={drillKeyActivate}>
           {rows.map((r) => (
-            <tr key={r.key}>
+            <tr
+              key={r.key}
+              className={onRow ? 'stats-row--link' : undefined}
+              tabIndex={onRow ? 0 : undefined}
+              title={onRow ? '点击查看明细' : undefined}
+              onClick={() => onRow?.(r)}
+            >
               <td className="name">{r.label}</td>
               <td className="num">{r.total}</td>
               <td className="num">{r.sent}</td>
-              <td className="num">{r.failed}</td>
-              <td className="num">{r.waiting}</td>
-              <td className="num">{formatRate(r.successRate)}</td>
+              {showOutcome && <td className="num">{r.failed}</td>}
+              {showOutcome && <td className="num">{r.waiting}</td>}
+              {showOutcome && <td className="num">{formatRate(r.successRate)}</td>}
               <td className="num">{formatScore(r.avgScore)}</td>
             </tr>
           ))}
@@ -304,7 +353,7 @@ function CrossTable({ rows }: { rows: CrossRow[] }) {
   );
 }
 
-function AttributionTable({ rows, minSample }: { rows: AttributionRow[]; minSample: number }) {
+function AttributionTable({ rows, minSample, onRow }: { rows: AttributionRow[]; minSample: number; onRow?: (r: AttributionRow) => void }) {
   if (rows.length === 0) return <Text type="secondary" style={{ fontSize: 12 }}>暂无已投递样本</Text>;
   return (
     <div className="stats-table-wrap">
@@ -319,9 +368,15 @@ function AttributionTable({ rows, minSample }: { rows: AttributionRow[]; minSamp
             <th className="num">沉默</th>
           </tr>
         </thead>
-        <tbody>
+        <tbody onKeyDown={drillKeyActivate}>
           {rows.map((r) => (
-            <tr key={r.key}>
+            <tr
+              key={r.key}
+              className={onRow ? 'stats-row--link' : undefined}
+              tabIndex={onRow ? 0 : undefined}
+              title={onRow ? '点击查看明细' : undefined}
+              onClick={() => onRow?.(r)}
+            >
               <td className="name">
                 {r.label}
                 {r.sent < minSample && (
@@ -351,7 +406,28 @@ export default function Stats() {
   const config = useSettingsStore((s) => s.config);
   const setRoute = useAppStore((s) => s.setRoute);
 
-  const [range, setRange] = useState<StatsRangeKey>('7d');
+  const [range, setRange] = useState<StatsRangeKey>(DEFAULT_STATS_RANGE);
+  // 选岗依据：按加入时间（既有口径）/ 按投递时间。默认值下页面与改动前完全一致。
+  const [axis, setAxis] = useState<StatsAxis>('created');
+  // 自定义起止日（当地 0 点）。切到「自定义」时若还没选过，默认取近 7 天，保证视图立刻可用。
+  const [custom, setCustom] = useState<StatsCustomRange | null>(null);
+  // 下钻：当前点开的桶（null = 抽屉关闭）。明细列表与汇总数字出自同一判定，列表按选岗时间倒序。
+  const [drill, setDrill] = useState<StatsBucketRef | null>(null);
+  const defaultCustom = (now: number): StatsCustomRange => {
+    const d = new Date(now);
+    d.setHours(0, 0, 0, 0);
+    return { from: d.getTime() - 6 * 86_400_000, to: d.getTime() };
+  };
+  /** 页面快照与导出快照共用同一份入参构造，避免两处口径各写一遍 */
+  const buildScope = useCallback(
+    (now?: number): BuildStatsInput => {
+      const base = { pending, taskRuns, directionPlan, config, axis, ...(now !== undefined ? { now } : {}) };
+      return range === 'custom'
+        ? { ...base, range: 'custom', custom: custom ?? defaultCustom(now ?? Date.now()) }
+        : { ...base, range };
+    },
+    [pending, taskRuns, directionPlan, config, range, axis, custom]
+  );
   const [crossBy, setCrossBy] = useState<'platform' | 'direction'>('platform');
   const [exporting, setExporting] = useState<ExportKind | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
@@ -367,9 +443,16 @@ export default function Stats() {
   }, []);
 
   const snapshot = useMemo<StatsSnapshot>(
-    () => buildStatsSnapshot({ pending, taskRuns, directionPlan, config, range }),
-    [pending, taskRuns, directionPlan, config, range]
+    () => buildStatsSnapshot(buildScope()),
+    [buildScope]
   );
+
+  const drillItems = useMemo(() => {
+    if (!drill) return [];
+    return statsBucketItems(pending, snapshot, taskRuns, drill).sort(
+      (a, b) => (statsMemberTime(b, axis) ?? 0) - (statsMemberTime(a, axis) ?? 0)
+    );
+  }, [drill, pending, snapshot, taskRuns, axis]);
 
   // 评分校准：只读归因结果，不碰任何分数
   const calibration = useMemo(
@@ -384,7 +467,7 @@ export default function Stats() {
       setExporting(kind);
       try {
         // 导出时重建快照：拿到「此刻」的数据与生成时间，避免用上一次渲染的旧快照
-        const snap = buildStatsSnapshot({ pending, taskRuns, directionPlan, config, range, now: Date.now() });
+        const snap = buildStatsSnapshot(buildScope(Date.now()));
         let outcome: ExportOutcome;
         if (kind === 'report') {
           outcome = await saveReportPdf(exportFilename('report', snap, 'pdf'), buildStatsReportHtml(snap, appVersion));
@@ -426,33 +509,56 @@ export default function Stats() {
         setExporting(null);
       }
     },
-    [exporting, pending, taskRuns, directionPlan, config, range, appVersion, addLog]
+    [exporting, buildScope, pending, taskRuns, config, appVersion, addLog]
   );
 
-  /* ---------- 指标卡 ---------- */
-  const overviewCards = [
-    { icon: <TeamOutlined />, cls: 'teal', title: '岗位总数', value: snapshot.total, note: '范围内已记录岗位', badge: '记录' },
-    {
-      icon: <CheckCircleFilled />, cls: 'green', title: '已投递', value: snapshot.sent,
-      note: '投递成功', pctText: `${pct(snapshot.sent, snapshot.total)}%`,
-    },
-    {
-      icon: <ClockCircleOutlined />, cls: 'blue', title: '待处理', value: snapshot.waiting,
-      note: '待确认 / 待投递 / 投递中 / 已打开', pctText: `${pct(snapshot.waiting, snapshot.total)}%`,
-    },
-    {
-      icon: <CloseCircleFilled />, cls: 'red', title: '失败', value: snapshot.failed,
-      note: '可重试或忽略', pctText: `${pct(snapshot.failed, snapshot.total)}%`,
-    },
-    {
-      icon: <StopOutlined />, cls: 'orange', title: '跳过 / 忽略', value: snapshot.skippedIgnored,
-      note: '未投递岗位', pctText: `${pct(snapshot.skippedIgnored, snapshot.total)}%`,
-    },
-    { icon: <AimOutlined />, cls: 'purple', title: '已确认方向', value: snapshot.directionCount, note: '投递方向模板', badge: '模板' },
-  ];
+  /* ---------- 指标卡（按选岗依据切换：投出的岗位全是「已投递」，待处理 / 失败 / 跳过恒为 0，换成后续进展） ---------- */
+  const bySentAxis = axis === 'sent';
+  /** 漏斗各环的分母称呼：按加入时间是「采集」，按投递时间是「投出」 */
+  const funnelBase = bySentAxis ? '投出' : '采集';
+  type OverviewCard = {
+    icon: React.ReactNode; cls: string; title: string; value: number | string; note: string;
+    pctText?: string; badge?: string;
+    /** 可下钻的卡片带上桶引用；没有的（均分、方向模板数）不是岗位计数，不可点 */
+    drill?: StatsBucketRef;
+  };
+  const overviewCards: OverviewCard[] = bySentAxis
+    ? [
+        { icon: <CheckCircleFilled />, cls: 'green', title: '投出岗位', value: snapshot.total, note: '范围内投递成功的岗位', badge: '投递', drill: { kind: 'all' } },
+        {
+          icon: <MessageOutlined />, cls: 'teal', title: '已回复', value: snapshot.funnel.replied,
+          note: 'AI 跟聊回复成功', pctText: `${pct(snapshot.funnel.replied, snapshot.total)}%`, drill: { kind: 'funnel', key: 'replied' },
+        },
+        {
+          icon: <TeamOutlined />, cls: 'blue', title: '约面 / 面试 / Offer', value: snapshot.funnel.interviewCount,
+          note: '按求职进展标记', pctText: `${pct(snapshot.funnel.interviewCount, snapshot.total)}%`, drill: { kind: 'funnel', key: 'interview' },
+        },
+        { icon: <AimOutlined />, cls: 'purple', title: '平均匹配分', value: formatScore(snapshot.avgScore), note: '仅统计已有 AI 分数的岗位' },
+        { icon: <RiseOutlined />, cls: 'orange', title: '推荐档占比', value: formatRate(snapshot.recommendRate), note: 'AI 判为「推荐投递」', drill: { kind: 'decision', key: 'recommend' } },
+        { icon: <FlagOutlined />, cls: 'purple', title: '已确认方向', value: snapshot.directionCount, note: '投递方向模板', badge: '模板' },
+      ]
+    : [
+        { icon: <TeamOutlined />, cls: 'teal', title: '岗位总数', value: snapshot.total, note: '范围内已记录岗位', badge: '记录', drill: { kind: 'all' } },
+        {
+          icon: <CheckCircleFilled />, cls: 'green', title: '已投递', value: snapshot.sent,
+          note: '投递成功', pctText: `${pct(snapshot.sent, snapshot.total)}%`, drill: { kind: 'status', status: 'sent' },
+        },
+        {
+          icon: <ClockCircleOutlined />, cls: 'blue', title: '待处理', value: snapshot.waiting,
+          note: '待确认 / 待投递 / 投递中 / 已打开', pctText: `${pct(snapshot.waiting, snapshot.total)}%`, drill: { kind: 'waiting' },
+        },
+        {
+          icon: <CloseCircleFilled />, cls: 'red', title: '失败', value: snapshot.failed,
+          note: '可重试或忽略', pctText: `${pct(snapshot.failed, snapshot.total)}%`, drill: { kind: 'status', status: 'failed' },
+        },
+        {
+          icon: <StopOutlined />, cls: 'orange', title: '跳过 / 忽略', value: snapshot.skippedIgnored,
+          note: '未投递岗位', pctText: `${pct(snapshot.skippedIgnored, snapshot.total)}%`, drill: { kind: 'skippedIgnored' },
+        },
+        { icon: <AimOutlined />, cls: 'purple', title: '已确认方向', value: snapshot.directionCount, note: '投递方向模板', badge: '模板' },
+      ];
 
   const empty = pending.length === 0 && taskRuns.length === 0;
-
   const exportMenu = {
     items: [
       { key: 'detail', label: '岗位明细 CSV', icon: <DownloadOutlined /> },
@@ -471,16 +577,12 @@ export default function Stats() {
             <BarChartOutlined className="page-title-icon" />数据统计
           </h1>
           <p className="page-sub">
-            基于本地任务与岗位记录实时聚合，无需联网。岗位指标按「加入时间」落在所选范围内统计；
-            趋势「已投递」按投递成功时间归桶。每次导出都会弹出系统保存对话框，由你选择保存位置。
+            基于本地任务与岗位记录实时聚合，无需联网。{STATS_AXIS_META[axis].note}
+            {axis === 'created' ? '；趋势「已投递」按投递成功时间归桶' : '；失败岗位没有投递时间记录，不在本视图统计'}。
+            每次导出都会弹出系统保存对话框，由你选择保存位置。
           </p>
         </div>
         <div className="page-head-extra stats-head-extra">
-          <Segmented
-            value={range}
-            onChange={(v) => setRange(v as StatsRangeKey)}
-            options={STATS_RANGES.map((r) => ({ label: r.label, value: r.key }))}
-          />
           <Dropdown
             menu={exportMenu}
             trigger={['click']}
@@ -494,6 +596,46 @@ export default function Stats() {
           </Dropdown>
         </div>
       </div>
+
+      {/* 时间范围 + 选岗依据：独立一行工具栏，不与页头的导出按钮挤在一起 */}
+      {!empty && (
+        <Card size="small" className="stats-scope-bar">
+          <div className="stats-scope-bar__row">
+            <span className="stats-scope-bar__label">时间范围</span>
+            <Segmented
+              value={range}
+              onChange={(v) => {
+                const next = v as StatsRangeKey;
+                setRange(next);
+                if (next === 'custom') setCustom((c) => c ?? defaultCustom(Date.now()));
+              }}
+              options={STATS_RANGES.map((r) => ({ label: r.label, value: r.key }))}
+            />
+            {range === 'custom' && (
+              <DatePicker.RangePicker
+                value={[dayjs(custom?.from), dayjs(custom?.to)]}
+                allowClear={false}
+                disabledDate={(d) => d.isAfter(dayjs(), 'day')}
+                onChange={(vals) => {
+                  if (vals?.[0] && vals?.[1]) {
+                    setCustom({ from: vals[0].startOf('day').valueOf(), to: vals[1].startOf('day').valueOf() });
+                  }
+                }}
+              />
+            )}
+            <span className="stats-scope-bar__label">选岗依据</span>
+            <Segmented
+              value={axis}
+              onChange={(v) => setAxis(v as StatsAxis)}
+              options={(Object.keys(STATS_AXIS_META) as StatsAxis[]).map((k) => ({ label: STATS_AXIS_META[k].label, value: k }))}
+            />
+            <span className="stats-scope-bar__hint">
+              {rangeText(snapshot)} · 范围内 {snapshot.total} 个岗位
+              {snapshot.untimed > 0 ? ` · 另有 ${snapshot.untimed} 条已投递记录缺投递时间，未计入` : ''}
+            </span>
+          </div>
+        </Card>
+      )}
 
       {empty ? (
         <Card>
@@ -521,7 +663,15 @@ export default function Stats() {
           {/* 总览指标卡 */}
           <div className="stat-cards-grid">
             {overviewCards.map((c) => (
-              <div className={`stat-card stat-card-${c.cls}`} key={c.title}>
+              <div
+                className={`stat-card stat-card-${c.cls}${c.drill ? ' stat-card--link' : ''}`}
+                key={c.title}
+                role={c.drill ? 'button' : undefined}
+                tabIndex={c.drill ? 0 : undefined}
+                title={c.drill ? '点击查看明细' : undefined}
+                onClick={() => { if (c.drill) setDrill(c.drill); }}
+                onKeyDown={(e) => { if (c.drill && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); setDrill(c.drill); } }}
+              >
                 <div className="stat-card-spine" />
                 <div className="stat-card-content">
                   <div className="stat-card-header">
@@ -542,27 +692,30 @@ export default function Stats() {
             ))}
           </div>
 
-          {/* 状态分布 + AI 匹配分析 */}
-          <div className="stats-row stats-row--2">
-            <Card
-              size="small"
-              title="岗位状态分布"
-              className="stats-card-status"
-              extra={<Text type="secondary" style={{ fontSize: 12 }}>共 {snapshot.total} 条记录</Text>}
-            >
-              <div className="status-hbar-list">
-                {STATS_STATUS_META.map((m) => (
-                  <HBar
-                    key={m.key}
-                    label={m.label}
-                    hint={m.hint}
-                    value={snapshot.counts[m.key] ?? 0}
-                    total={snapshot.total}
-                    color={m.color}
-                  />
-                ))}
-              </div>
-            </Card>
+          {/* 状态分布 + AI 匹配分析（按投递时间选岗时范围内全是「已投递」，状态分布恒为一根满格，整卡不展示） */}
+          <div className={`stats-row${bySentAxis ? '' : ' stats-row--2'}`}>
+            {bySentAxis ? null : (
+              <Card
+                size="small"
+                title="岗位状态分布"
+                className="stats-card-status"
+                extra={<Text type="secondary" style={{ fontSize: 12 }}>共 {snapshot.total} 条记录</Text>}
+              >
+                <div className="status-hbar-list">
+                  {STATS_STATUS_META.map((m) => (
+                    <HBar
+                      key={m.key}
+                      label={m.label}
+                      hint={m.hint}
+                      value={snapshot.counts[m.key] ?? 0}
+                      total={snapshot.total}
+                      color={m.color}
+                      onClick={() => setDrill({ kind: 'status', status: m.key })}
+                    />
+                  ))}
+                </div>
+              </Card>
+            )}
 
             <Card
               size="small"
@@ -609,6 +762,7 @@ export default function Stats() {
                         value={snapshot.fitLevels[m.key] ?? 0}
                         total={snapshot.analyzed || 1}
                         color={m.color}
+                        onClick={() => setDrill({ kind: 'fit', key: m.key })}
                       />
                     ))
                   )}
@@ -619,10 +773,10 @@ export default function Stats() {
                     <Text type="secondary" style={{ fontSize: 12 }}>尚无匹配分数</Text>
                   ) : (
                     <>
-                      <HBar label="高（70 及以上）" value={snapshot.scoreBands.high} total={snapshot.scoreBands.total} color={STATUS_COLORS.success} />
-                      <HBar label="中（40-69）" value={snapshot.scoreBands.mid} total={snapshot.scoreBands.total} color={STATUS_COLORS.warning} />
-                      <HBar label="低（40 以下）" value={snapshot.scoreBands.low} total={snapshot.scoreBands.total} color={STATUS_COLORS.danger} />
-                      <HBar label="未分析" value={snapshot.scoreBands.none} total={snapshot.scoreBands.total} color="#CBD5E1" />
+                      <HBar label="高（70 及以上）" value={snapshot.scoreBands.high} total={snapshot.scoreBands.total} color={STATUS_COLORS.success} onClick={() => setDrill({ kind: 'scoreBand', key: 'high' })} />
+                      <HBar label="中（40-69）" value={snapshot.scoreBands.mid} total={snapshot.scoreBands.total} color={STATUS_COLORS.warning} onClick={() => setDrill({ kind: 'scoreBand', key: 'mid' })} />
+                      <HBar label="低（40 以下）" value={snapshot.scoreBands.low} total={snapshot.scoreBands.total} color={STATUS_COLORS.danger} onClick={() => setDrill({ kind: 'scoreBand', key: 'low' })} />
+                      <HBar label="未分析" value={snapshot.scoreBands.none} total={snapshot.scoreBands.total} color="#CBD5E1" onClick={() => setDrill({ kind: 'scoreBand', key: 'none' })} />
                     </>
                   )}
                 </div>
@@ -690,29 +844,54 @@ export default function Stats() {
                   <Tag color="green" icon={<RiseOutlined />} style={{ borderRadius: 6 }}>
                     回复率 {formatRate(snapshot.funnel.replyRate)}
                   </Tag>
-                  <Tag color="cyan" icon={<RiseOutlined />} style={{ borderRadius: 6 }}>
-                    打开率 {formatRate(snapshot.funnel.openRate)}
-                  </Tag>
+                  {bySentAxis ? null : (
+                    <Tag color="cyan" icon={<RiseOutlined />} style={{ borderRadius: 6 }}>
+                      打开率 {formatRate(snapshot.funnel.openRate)}
+                    </Tag>
+                  )}
                 </Space>
               }
             >
               <div className="status-hbar-list">
-                <HBar label="采集入队" hint="已入队（时间范围内）" value={snapshot.funnel.discovered} total={snapshot.funnel.discovered || 1} color="#3B82F6" />
-                <HBar label="已投递" hint={snapshot.funnel.sent > 0 ? `占采集 ${pct(snapshot.funnel.sent, snapshot.funnel.discovered)}%` : '尚未投递'} value={snapshot.funnel.sent} total={snapshot.funnel.discovered || 1} color={STATUS_COLORS.success} />
-                <HBar label="已打开沟通" hint={snapshot.funnel.opened > 0 ? `占采集 ${pct(snapshot.funnel.opened, snapshot.funnel.discovered)}%` : '尚未打开沟通窗'} value={snapshot.funnel.opened} total={snapshot.funnel.discovered || 1} color="#A78BFA" />
-                <HBar label="已回复" hint={snapshot.funnel.replied > 0 ? `AI 回复成功，占采集 ${pct(snapshot.funnel.replied, snapshot.funnel.discovered)}%` : '暂无回复'} value={snapshot.funnel.replied} total={snapshot.funnel.discovered || 1} color={STATUS_COLORS.warning} />
+                {/* 按投递时间选岗：范围内岗位本身就是「已投递」，漏斗从投出岗位起算，不再画采集与打开两环 */}
+                {bySentAxis ? null : (
+                  <HBar label="采集入队" hint="已入队（时间范围内）" value={snapshot.funnel.discovered} total={snapshot.funnel.discovered || 1} color="#3B82F6" onClick={() => setDrill({ kind: 'all' })} />
+                )}
+                <HBar
+                  label={bySentAxis ? '投出岗位' : '已投递'}
+                  hint={snapshot.funnel.sent > 0 ? `占${funnelBase} ${pct(snapshot.funnel.sent, snapshot.funnel.discovered)}%` : '尚未投递'}
+                  value={snapshot.funnel.sent}
+                  total={snapshot.funnel.discovered || 1}
+                  color={STATUS_COLORS.success}
+                  onClick={() => setDrill({ kind: 'status', status: 'sent' })}
+                />
+                {bySentAxis ? null : (
+                  <HBar label="已打开沟通" hint={snapshot.funnel.opened > 0 ? `占采集 ${pct(snapshot.funnel.opened, snapshot.funnel.discovered)}%` : '尚未打开沟通窗'} value={snapshot.funnel.opened} total={snapshot.funnel.discovered || 1} color="#A78BFA" onClick={() => setDrill({ kind: 'status', status: 'opened' })} />
+                )}
+                <HBar
+                  label="已回复"
+                  hint={snapshot.funnel.replied > 0 ? `AI 回复成功，占${funnelBase} ${pct(snapshot.funnel.replied, snapshot.funnel.discovered)}%` : '暂无回复'}
+                  value={snapshot.funnel.replied}
+                  total={snapshot.funnel.discovered || 1}
+                  color={STATUS_COLORS.warning}
+                  onClick={() => setDrill({ kind: 'funnel', key: 'replied' })}
+                />
                 <HBar
                   label="面试"
                   hint={snapshot.funnel.interviewCount > 0
-                    ? `已约面 / 已面试 / 已获 Offer，占采集 ${pct(snapshot.funnel.interviewCount, snapshot.funnel.discovered)}%`
+                    ? `已约面 / 已面试 / 已获 Offer，占${funnelBase} ${pct(snapshot.funnel.interviewCount, snapshot.funnel.discovered)}%`
                     : '暂无面试进展（可在岗位卡「求职进展」标记，AI 跟聊识别到约面会自动记录）'}
                   value={snapshot.funnel.interviewCount}
                   total={snapshot.funnel.discovered || 1}
                   color={snapshot.funnel.interviewCount > 0 ? STATUS_COLORS.success : '#CBD5E1'}
+                  onClick={() => setDrill({ kind: 'funnel', key: 'interview' })}
                 />
               </div>
               <p className="stats-note">
-                转化链路「采集入队 → 已投递 → 已打开沟通 → 已回复 → 面试」；「已回复」按 AI 跟聊回复成功（replySentAt）计数、
+                {bySentAxis
+                  ? '按投递时间选岗时，转化链路从「投出岗位」起算到「已回复」再到「面试」；'
+                  : '转化链路「采集入队 → 已投递 → 已打开沟通 → 已回复 → 面试」；'}
+                「已回复」按 AI 跟聊回复成功（replySentAt）计数、
                 仍属「已投递」（回复率不重复统计）；「面试」按求职进展（progressStage）统计，旧数据无该字段时显示 0。
               </p>
             </Card>
@@ -734,6 +913,7 @@ export default function Stats() {
                     value={snapshot.progressStages.counts[m.key] ?? 0}
                     total={snapshot.total}
                     color={m.color}
+                    onClick={() => setDrill({ kind: 'progress', key: m.key })}
                   />
                 ))}
                 <HBar
@@ -742,6 +922,7 @@ export default function Stats() {
                   value={snapshot.progressStages.unknown}
                   total={snapshot.total}
                   color="#CBD5E1"
+                  onClick={() => setDrill({ kind: 'progress', key: 'unknown' })}
                 />
               </div>
               <p className="stats-note">
@@ -761,11 +942,11 @@ export default function Stats() {
               <div className="stats-row stats-row--2">
                 <div>
                   <div className="block-label">按适配档位</div>
-                  <AttributionTable rows={snapshot.attribution.byFitLevel} minSample={snapshot.attribution.minSample} />
+                  <AttributionTable rows={snapshot.attribution.byFitLevel} minSample={snapshot.attribution.minSample} onRow={(r) => setDrill({ kind: 'attrFit', key: r.key })} />
                 </div>
                 <div>
                   <div className="block-label">按平台</div>
-                  <AttributionTable rows={snapshot.attribution.byPlatform} minSample={snapshot.attribution.minSample} />
+                  <AttributionTable rows={snapshot.attribution.byPlatform} minSample={snapshot.attribution.minSample} onRow={(r) => setDrill({ kind: 'attrPlatform', key: r.key })} />
                 </div>
               </div>
               <p className="stats-note">
@@ -800,7 +981,7 @@ export default function Stats() {
                         <th className="num">约面率</th>
                       </tr>
                     </thead>
-                    <tbody>
+                    <tbody onKeyDown={drillKeyActivate}>
                       {calibration.buckets.map((b) => (
                         <tr key={b.key}>
                           <td className="name">
@@ -865,9 +1046,12 @@ export default function Stats() {
                   <div className="quality-note">仅统计已有 AI 分数的岗位</div>
                 </div>
                 <div className="quality-item">
-                  <div className="quality-label">投递成功率</div>
-                  <div className="quality-value">{formatRate(snapshot.successRate)}</div>
-                  <div className="quality-note">已投递 {snapshot.sent} / 失败 {snapshot.failed}</div>
+                  {/* 按投递时间选岗时失败岗位不在范围内，成功率恒为 100% 没有信息量，改看已回复率 */}
+                  <div className="quality-label">{bySentAxis ? '已回复率' : '投递成功率'}</div>
+                  <div className="quality-value">{formatRate(bySentAxis ? snapshot.funnel.replyRate : snapshot.successRate)}</div>
+                  <div className="quality-note">
+                    {bySentAxis ? `已回复 ${snapshot.funnel.replied} / 投出 ${snapshot.total}` : `已投递 ${snapshot.sent} / 失败 ${snapshot.failed}`}
+                  </div>
                 </div>
               </div>
 
@@ -912,7 +1096,11 @@ export default function Stats() {
                 />
               }
             >
-              <CrossTable rows={crossBy === 'platform' ? snapshot.platformCross : snapshot.directionCross} />
+              <CrossTable
+              rows={crossBy === 'platform' ? snapshot.platformCross : snapshot.directionCross}
+              axis={axis}
+              onRow={(r) => setDrill(crossBy === 'platform' ? { kind: 'platform', key: r.key as JobPlatform } : { kind: 'direction', key: r.key })}
+            />
               <p className="stats-note">
                 成功率 = 已投递 /（已投递 + 失败）；「待处理」含待确认、待投递、投递中与已打开沟通窗。
                 方向按岗位所属任务归类，未关联任务的记为「未归属方向」。
@@ -923,10 +1111,10 @@ export default function Stats() {
           {/* Top 榜 + 任务概览 */}
           <div className="stats-row stats-row--3">
             <Card size="small" title="公司 Top">
-              <TopList items={snapshot.companyTop} icon={<RocketOutlined />} />
+              <TopList items={snapshot.companyTop} icon={<RocketOutlined />} onPick={(name) => setDrill({ kind: 'company', key: name })} />
             </Card>
             <Card size="small" title="城市 Top">
-              <TopList items={snapshot.cityTop} icon={<EnvironmentOutlined />} />
+              <TopList items={snapshot.cityTop} icon={<EnvironmentOutlined />} onPick={(name) => setDrill({ kind: 'city', key: name })} />
             </Card>
             <Card size="small" title="任务概览"
               extra={<Text type="secondary" style={{ fontSize: 12 }}>共 {snapshot.taskTotal} 个</Text>}>
@@ -956,19 +1144,48 @@ export default function Stats() {
           <div className="stats-block">
             <Card size="small" title="状态汇总"
               extra={<Text type="secondary" style={{ fontSize: 12 }}>口径与上方指标卡一致</Text>}>
-              <div className="summary-grid">
-                <div className="summary-row"><span>已投递</span><b className="c-success">{snapshot.sent}</b></div>
-                <div className="summary-row"><span>失败</span><b className="c-danger">{snapshot.failed}</b></div>
-                <div className="summary-row"><span>跳过 / 忽略</span><b>{snapshot.skippedIgnored}</b></div>
-                <div className="summary-row"><span>待处理</span><b className="c-info">{snapshot.waiting}</b></div>
-                <div className="summary-row"><span>已打开沟通窗</span><b>{snapshot.opened}</b></div>
-                <div className="summary-row"><span>不推荐</span><b className="c-warning">{snapshot.rejected}</b></div>
+              <div className="summary-grid" onKeyDown={drillKeyActivate}>
+                <div className="summary-row summary-row--link" role="button" tabIndex={0} title="点击查看明细" onClick={() => setDrill(bySentAxis ? { kind: 'all' } : { kind: 'status', status: 'sent' })}>
+                  <span>{bySentAxis ? '投出岗位' : '已投递'}</span><b className="c-success">{snapshot.sent}</b>
+                </div>
+                {bySentAxis ? (
+                  <>
+                <div className="summary-row summary-row--link" role="button" tabIndex={0} title="点击查看明细" onClick={() => setDrill({ kind: 'funnel', key: 'replied' })}><span>已回复</span><b>{snapshot.funnel.replied}</b></div>
+                <div className="summary-row summary-row--link" role="button" tabIndex={0} title="点击查看明细" onClick={() => setDrill({ kind: 'funnel', key: 'interview' })}><span>约面 / 面试 / Offer</span><b>{snapshot.funnel.interviewCount}</b></div>
+                    {snapshot.untimed > 0 && <div className="summary-row"><span>缺投递时间的已投递记录</span><b className="c-warning">{snapshot.untimed}（未计入）</b></div>}
+                  </>
+                ) : (
+                  <>
+                <div className="summary-row summary-row--link" role="button" tabIndex={0} title="点击查看明细" onClick={() => setDrill({ kind: 'status', status: 'failed' })}><span>失败</span><b className="c-danger">{snapshot.failed}</b></div>
+                <div className="summary-row summary-row--link" role="button" tabIndex={0} title="点击查看明细" onClick={() => setDrill({ kind: 'skippedIgnored' })}><span>跳过 / 忽略</span><b>{snapshot.skippedIgnored}</b></div>
+                <div className="summary-row summary-row--link" role="button" tabIndex={0} title="点击查看明细" onClick={() => setDrill({ kind: 'waiting' })}><span>待处理</span><b className="c-info">{snapshot.waiting}</b></div>
+                <div className="summary-row summary-row--link" role="button" tabIndex={0} title="点击查看明细" onClick={() => setDrill({ kind: 'status', status: 'opened' })}><span>已打开沟通窗</span><b>{snapshot.opened}</b></div>
+                <div className="summary-row summary-row--link" role="button" tabIndex={0} title="点击查看明细" onClick={() => setDrill({ kind: 'status', status: 'rejected' })}><span>不推荐</span><b className="c-warning">{snapshot.rejected}</b></div>
+                  </>
+                )}
+                {/* 特别关注：关注已投是「已投递」的子集，单列不进状态分布，避免重复计数 */}
+                <div className="summary-row summary-row--link" role="button" tabIndex={0} title="点击查看明细" onClick={() => setDrill({ kind: 'attention', key: 'held' })}>
+                  <span>关注暂存</span><b className="c-warning">{snapshot.attention.held}</b>
+                </div>
+                <div className="summary-row summary-row--link" role="button" tabIndex={0} title="点击查看明细" onClick={() => setDrill({ kind: 'attention', key: 'delivered' })}>
+                  <span>关注已投</span><b className="c-success">{snapshot.attention.delivered}</b>
+                </div>
                 <div className="summary-row"><span>AI 分析覆盖</span><b className="c-brand">{Math.round(snapshot.analysisCoverage * 100)}%</b></div>
+                <div className="summary-row"><span>选岗依据</span><b className="summary-text">{STATS_AXIS_META[axis].label}</b></div>
                 <div className="summary-row"><span>导出时间范围</span><b className="summary-text">{rangeText(snapshot)}</b></div>
               </div>
             </Card>
           </div>
         </>
+      )}
+
+      {drill && (
+        <StatsDrillDrawer
+          title={statsBucketTitle(drill)}
+          items={drillItems}
+          axis={axis}
+          onClose={() => setDrill(null)}
+        />
       )}
     </div>
   );
