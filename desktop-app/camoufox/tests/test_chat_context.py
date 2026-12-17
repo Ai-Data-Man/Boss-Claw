@@ -291,6 +291,89 @@ class ChatContextRegression(unittest.TestCase):
         self.assertEqual(self.page.evaluate('Number(document.body.dataset.sendCount || 0)'), 0)
         self.assertEqual(self.page.locator('#chat-input').input_value(), '')
 
+    def test_login_precheck_accepts_identity_response_when_search_shell_has_no_header(self):
+        self.context.unroute('**/*')
+        def respond(route):
+            if '/wapi/zpuser/wap/getUserInfo.json' in route.request.url:
+                route.fulfill(status=200, content_type='application/json', body=json.dumps({
+                    'code': 0, 'zpData': {'userInfo': {'name': '离线测试用户'}}}))
+            else:
+                route.fulfill(status=200, content_type='text/html', body=document('加载中'))
+        self.context.route('**/*', respond)
+        self.page.goto('https://fixtures.invalid/web/geek/job', wait_until='domcontentloaded')
+        self.assertIsNone(server._boss_login_error(self.page))
+
+    def test_login_precheck_does_not_turn_bad_parameter_or_unknown_response_into_logged_out(self):
+        self.context.unroute('**/*')
+        self.context.route('**/*', lambda route: route.fulfill(status=200,
+            content_type='application/json' if '/wapi/' in route.request.url else 'text/html',
+            body=json.dumps({'code': 17, 'message': '缺少必要参数'}) if '/wapi/' in route.request.url else document('加载中')))
+        self.page.goto('https://fixtures.invalid/web/geek/job', wait_until='domcontentloaded')
+        result = server._boss_login_error(self.page)
+        self.assertEqual(result['code'], 500)
+        self.assertFalse(result['sent'])
+        self.assertNotIn('扫码', result['message'])
+
+    def test_login_precheck_keeps_explicit_login_failure_and_risk_codes(self):
+        for code in [31, 32, 35, 36, 37, 38]:
+            with self.subTest(code=code):
+                self.context.unroute('**/*')
+                self.context.route('**/*', lambda route: route.fulfill(status=200,
+                    content_type='application/json' if '/wapi/' in route.request.url else 'text/html',
+                    body=json.dumps({'code': code, 'message': '离线状态'}) if '/wapi/' in route.request.url else document('加载中')))
+                self.page.goto('https://fixtures.invalid/web/geek/job', wait_until='domcontentloaded')
+                result = server._boss_login_error(self.page)
+                self.assertEqual(result['code'], code)
+                self.assertFalse(result['sent'])
+
+    def test_login_precheck_blocks_actual_verification_without_identity_request(self):
+        self.content('<div>请完成验证</div>')
+        result = server._boss_login_error(self.page)
+        self.assertEqual(result['code'], 35)
+        self.assertFalse(result['sent'])
+
+    def test_login_precheck_waits_for_normal_security_transition_without_forcing_navigation(self):
+        self.context.unroute('**/*')
+        self.context.route('**/*', lambda route: route.fulfill(status=200, content_type='text/html',
+            body=document('请稍候', "setTimeout(()=>{history.replaceState({},'', '/job_detail/offline.html');document.body.innerHTML='<nav class=\"nav-resume-box\">在线简历</nav>';},80);")))
+        self.page.goto('https://fixtures.invalid/web/passport/zp/security.html', wait_until='domcontentloaded')
+        self.assertIsNone(server._boss_login_error(self.page, ready_timeout_ms=1200))
+        self.assertIn('/job_detail/offline.html', self.page.url)
+
+    def test_login_precheck_unfinished_transition_is_not_reported_as_manual_captcha(self):
+        self.context.unroute('**/*')
+        self.context.route('**/*', lambda route: route.fulfill(status=200, content_type='text/html', body=document('请稍候')))
+        self.page.goto('https://fixtures.invalid/web/passport/zp/security.html', wait_until='domcontentloaded')
+        result = server._boss_login_error(self.page, ready_timeout_ms=80)
+        self.assertEqual(result['code'], 500)
+        self.assertIn('页面尚未就绪', result['message'])
+        self.assertNotIn('扫码', result['message'])
+
+    def test_full_flow_explicit_login_failure_stops_before_job_or_send(self):
+        failure = {'ok': False, 'code': 31, 'sent': False, 'message': '明确登录失效'}
+        with self.offline_greeting(), \
+                patch.object(server, '_boss_login_error', return_value=failure), \
+                patch.object(server, '_enter_chat') as enter, \
+                patch.object(server, '_send_chat_text') as send:
+            result = server.first_contact_greeting('offline-job', GREETING, expected=EXPECTED)
+        self.assertEqual(result['code'], 31)
+        self.assertFalse(result['sent'])
+        self.assertIn('/web/geek/job?', self.page.url)
+        enter.assert_not_called()
+        send.assert_not_called()
+
+    def test_full_flow_job_page_not_ready_stops_before_opening_chat(self):
+        failure = {'ok': False, 'code': 500, 'sent': False, 'message': '页面尚未就绪'}
+        with self.offline_greeting(), \
+                patch.object(server, '_boss_login_error', side_effect=[None, failure]), \
+                patch.object(server, '_enter_chat') as enter, \
+                patch.object(server, '_send_chat_text') as send:
+            result = server.first_contact_greeting('offline-job', GREETING, expected=EXPECTED)
+        self.assertEqual(result['code'], 500)
+        self.assertFalse(result['sent'])
+        enter.assert_not_called()
+        send.assert_not_called()
+
     def test_full_flow_conflicting_identity_does_not_input_or_send(self):
         with self.offline_greeting():
             result = server.chat_greeting('offline-job', GREETING, expected={"recruiterName": "不同招聘者", "company": EXPECTED['company']})
