@@ -8,6 +8,7 @@
 // 窗口后台化开关：camoufoxCall 随每次请求下发 background 标志——
 // 桥是常驻进程、env 只读一次，请求级下发才能让设置页开关立即生效。
 import { useSettingsStore } from '@/store/useSettingsStore';
+import { judgeLiveness, type LivenessVerdict } from './liveness';
 
 /**
  * 单次搜索页数上限（issue #7）。
@@ -100,9 +101,45 @@ export interface CamoufoxSearchResult {
   pages?: number;
 }
 
+export interface CamoufoxJobLivenessEvidence {
+  /** 当前岗位详情顶部的可见状态短文本，不含 JD、推荐岗位或聊天正文。 */
+  text: string;
+  url: string;
+}
+
+/** 仅解释明确的发送前无入口结果，不能用关闭证据覆盖已发、待核实或风控。 */
+export function camoufoxClosedVerdict(result: {
+  code?: number; sent?: boolean; needsReview?: boolean; conflict?: boolean;
+  attempted?: boolean; textConfirmed?: boolean; outcome?: string;
+  jobLiveness?: CamoufoxJobLivenessEvidence;
+}): LivenessVerdict | null {
+  if (result.code !== 404 || result.sent !== false || result.needsReview || result.conflict
+    || result.attempted || result.textConfirmed || (result.outcome && result.outcome !== 'failed')) return null;
+  const evidence = result.jobLiveness;
+  if (!evidence || typeof evidence.text !== 'string' || typeof evidence.url !== 'string') return null;
+  try {
+    const url = new URL(evidence.url);
+    if (!['http:', 'https:'].includes(url.protocol)
+      || !['www.zhipin.com', 'zhipin.com'].includes(url.hostname)
+      || !/^\/job_detail\/[^/]+\.html$/.test(url.pathname)) return null;
+  } catch { return null; }
+  const verdict = judgeLiveness({ text: evidence.text, platform: 'boss' });
+  return verdict.dead ? verdict : null;
+}
+
 export interface CamoufoxSendResult {
   ok: boolean;
+  jobLiveness?: CamoufoxJobLivenessEvidence;
+  attempted?: boolean;
   sent?: boolean;
+  outcome?: 'sent' | 'already_contacted' | 'manual_reply' | 'failed' | 'needs_review' | 'external';
+  /** 本次新增文字气泡已确认，不能由 API 回执或「继续沟通」按钮代替。 */
+  textConfirmed?: boolean;
+  attachmentWarnings?: string[];
+  needsReview?: boolean;
+  reviewReason?: import('./reviewReason').ReviewReason;
+  retryable?: boolean;
+  conflict?: boolean;
   external?: boolean;
   code?: number;
   message?: string;
@@ -118,7 +155,11 @@ export interface ChatHistoryEntry {
 
 export interface CamoufoxChatResult {
   ok: boolean;
+  jobLiveness?: CamoufoxJobLivenessEvidence;
+  attempted?: boolean;
   sent?: boolean;
+  needsReview?: boolean;
+  reviewReason?: import('./reviewReason').ReviewReason;
   code?: number;
   message?: string;
   method?: string;
@@ -241,7 +282,8 @@ export async function camoufoxCall<T = any>(action: CamoufoxAction, payload?: Re
     .join('|') || 'global';
   const key = `${action}:${platform}:${scope}`;
   if (CAMOUFOX_IN_FLIGHT.has(key)) {
-    return ({ ok: false, error: '同一岗位/动作正在执行中，已阻止重复操作' }) as T;
+    return ({ ok: false, error: '同一岗位/动作正在执行中，已阻止重复操作',
+      ...(action === 'send' ? { outcome: 'failed', sent: false, retryable: false } : {}) }) as T;
   }
   CAMOUFOX_IN_FLIGHT.add(key);
   try {
@@ -252,7 +294,8 @@ export async function camoufoxCall<T = any>(action: CamoufoxAction, payload?: Re
       merged.background = useSettingsStore.getState().config.camoufox?.backgroundMode !== 'visible';
     }
     const r = await window.electron?.camoufoxCall?.(action, merged);
-    return (r as T) ?? ({ ok: false, error: '主进程未暴露 camoufox 接口' } as T);
+    return (r as T) ?? ({ ok: false, error: '主进程未暴露 camoufox 接口',
+      ...(action === 'send' ? { outcome: 'failed', sent: false, retryable: true } : {}) } as T);
   } finally {
     CAMOUFOX_IN_FLIGHT.delete(key);
   }
@@ -296,22 +339,26 @@ export function camoufoxSearch(
   });
 }
 
-/** 隐身发送招呼语。
- *  platform 缺省 boss（BOSS 只需 jobId）；非 BOSS 平台服务端走 platform_mods.deliver，
- *  job 字典需带 url（Python base.deliver 无 url 直接拒绝）与展示字段，这里一并透传。 */
+/** 首次投递独立完成招呼语发送，不进入自动跟聊。所有平台都透传目标身份。 */
 export function camoufoxSend(
   jobId: string,
   greeting: string,
   os?: string,
   platform: string = 'boss',
   job?: { url?: string; company?: string; recruiterName?: string; title?: string },
+  attachments?: {
+    sendResumeImage?: boolean;
+    sendOnlineResume?: boolean;
+    resumeImages?: CamoufoxResumeImageInput[];
+    attachmentDelaySeconds?: number;
+  },
 ): Promise<CamoufoxSendResult> {
   return camoufoxCall<CamoufoxSendResult>('send', {
     jobId,
     greeting,
     os: os || undefined,
     platform,
-    ...(platform !== 'boss' && job
+    ...(job
       ? {
         url: job.url || '',
         company: job.company || '',
@@ -319,6 +366,10 @@ export function camoufoxSend(
         jobTitle: job.title || '',
       }
       : {}),
+    sendResumeImage: Boolean(attachments?.sendResumeImage),
+    sendOnlineResume: Boolean(attachments?.sendOnlineResume),
+    resumeImages: attachments?.resumeImages || [],
+    attachmentDelaySeconds: Math.max(0, Number(attachments?.attachmentDelaySeconds ?? 4)),
   });
 }
 
@@ -330,7 +381,7 @@ export interface CamoufoxResumeImageInput {
 /**
  * 自动沟通（真正的浏览器操作）：打开可见浏览器窗口，真实点击「立即沟通」、
  * 真实键盘输入招呼语并发送，最后确认文字气泡。
- * 区别于 camoufoxSend（friend/add.json API 优先）。
+ * camoufoxSend 只负责首次投递；本入口按 mode 读取会话或处理后续回复。
  */
 export function camoufoxChat(
   jobId: string,

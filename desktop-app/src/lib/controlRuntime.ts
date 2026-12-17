@@ -524,6 +524,12 @@ const handlers: Record<string, Handler> = {
     if ('watchlistedAt' in patch) {
       return { applied: false, message: '关注标记只能由「特别关注」与放行动作写入，通用更新不接受 watchlistedAt' };
     }
+    const guardedFields = ['needsReview', 'riskBlocked', 'sentAt', 'replySentAt', 'reviewReason'];
+    if (guardedFields.some((key) => key in patch)
+      || ((exist.needsReview || exist.riskBlocked || exist.sentAt || exist.replySentAt || exist.status === 'sent')
+        && ('status' in patch || 'approvedAt' in patch))) {
+      return { applied: false, message: '发送记录和待核实保护不能通过通用更新改写，请使用应用内人工核对入口' };
+    }
     if ((patch as Partial<PendingItem>).status === 'watchlisted' || (exist.status === 'watchlisted' && ['status', 'approvedAt', 'sentAt', 'replySentAt'].some((key) => key in patch))) {
       return { applied: false, message: '关注暂存不能通过通用更新放行，请在应用内明确加入投递队列或移回待确认' };
     }

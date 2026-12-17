@@ -69,7 +69,7 @@ import { buildSearchQueue, type SearchQueueItem } from '@/lib/bossclaw/searchUrl
 // 工作台搜索 / 组合筛选 / 排序（纯函数层，回归见 workbench-filter-regression.mjs）
 import { filterJobs, sortJobs, cityOptions, WB_SORT_OPTIONS, type WbSortKey } from '@/lib/bossclaw/workbenchFilter';
 import { buildPlatformSearchQueue, bossCriteriaFromQueueItem, describePlatformCriteria, type PlatformSearchQueueItem } from '@/lib/bossclaw/platformUrls';
-import { collectFaultScope, platformEnabled, platformLabel, sortedEnabledPlatforms, PLATFORM_IDS, type JobPlatform } from '@/lib/bossclaw/platforms';
+import { collectFaultScope, platformEnabled, platformLabel, platformSupports, sortedEnabledPlatforms, PLATFORM_IDS, type JobPlatform } from '@/lib/bossclaw/platforms';
 import {
   effectiveDailyCapFor, dailySentCountFor, isLockedOut,
   cooldownRemaining, classifyRiskCode, humanDelayMs, SAFETY_LIMITS, resolveCooldownMs, nextCooldownUntil,
@@ -81,6 +81,7 @@ import { isWithinActiveWindow, nextActiveStartMs, formatActiveWindow, batchRestD
 import { resolveCityCode, loadBossCityCodes } from '@/lib/bossclaw/searchUrl';
 import { camoufoxSearch, camoufoxSend, camoufoxStatus, camoufoxView, isCamoufoxStopCode, isCamoufoxEnvCode, type CamoufoxJob } from '@/lib/bossclaw/camoufox';
 import { shouldPreferStealthChannel, viewChannelFor } from '@/lib/bossclaw/engineRouting';
+import { resolveFirstContactResult } from '@/lib/bossclaw/firstContactResult';
 import { claimDelivery, isDeliveryClaimed, releaseDelivery } from '@/lib/bossclaw/deliveryLock';
 import type { JobMeta, PendingItem, TaskRun, TaskStage } from '@/lib/bossclaw/types';
 import { useAutoChatStore } from '@/store/useAutoChatStore';
@@ -982,8 +983,10 @@ export default function Workbench() {
   };
 
   const onRetry = (id: string) => {
-    const item = pending.find((p) => p.id === id);
+    const item = useDataStore.getState().pending.find((p) => p.id === id);
     if (item?.riskBlocked) { message.warning('该岗位曾触发平台风控拦截（验证/封禁），禁止重试，请人工核对'); return; }
+    if (item?.needsReview) { message.warning('发送结果待核实，请先确认是否已发送，再使用对应的人工处理入口'); return; }
+    if (item?.sentAt || item?.replySentAt) { message.warning('该岗位已有发送记录，不自动重新投递'); return; }
     // 重置时一并清掉「探活判死」标记：用户既然主动重试，就应该重新走一遍判定，
     // 而不是顶着 closedDetectedAt 直接被下次出队再判死一次。
     updatePending(id, {
@@ -1025,7 +1028,8 @@ export default function Workbench() {
     recomputeStats();
   };
   const onReviewRequeue = (id: string) => {
-    const item = pending.find((p) => p.id === id);
+    const item = useDataStore.getState().pending.find((p) => p.id === id);
+    if (item?.riskBlocked) { message.warning('该岗位还有风控或身份冲突，不能重新入队，请先人工处理'); return; }
     updatePending(id, {
       status: 'approved_queue', needsReview: false, reviewReason: undefined, error: '',
       retryable: true, retryCount: (item?.retryCount || 0) + 1,
@@ -1187,9 +1191,12 @@ export default function Workbench() {
 
   const onRetryAllFailed = () => {
     // needsReview（发送结果证据不足）不参与批量重试：可能其实已经发出，重试会造成重复消息。
-    const retryable = pending.filter((p) => p.status === 'failed' && !p.riskBlocked && !p.needsReview);
+    const canRetry = (p: PendingItem) => p.status === 'failed' && p.retryable !== false
+      && !p.riskBlocked && !p.needsReview && !p.sentAt && !p.replySentAt;
+    const current = useDataStore.getState().pending;
+    const retryable = current.filter(canRetry);
     if (!retryable.length) { message.info('没有可重试的失败任务（需人工核对的岗位请单独确认后再重试）'); return; }
-    setPending(pending.map((p) => (p.status === 'failed' && !p.riskBlocked && !p.needsReview ? { ...p, status: 'approved_queue' as const, retryCount: (p.retryCount || 0) + 1, error: '', riskBlocked: false, needsReview: false, reviewReason: undefined, approvedAt: Date.now() } : p)));
+    setPending(current.map((p) => (canRetry(p) ? { ...p, status: 'approved_queue' as const, retryCount: (p.retryCount || 0) + 1, error: '', riskBlocked: false, needsReview: false, reviewReason: undefined, approvedAt: Date.now() } : p)));
     addLog('info', `已重新投递 ${retryable.length} 个失败任务`);
     recomputeStats();
     startDelivery();
@@ -2562,6 +2569,10 @@ export default function Workbench() {
     if (!shouldPreferStealthChannel(cfgC)) return;
     const liveCandidate = useDataStore.getState().pending.find((p) => p.id === candidate.id);
     if (!liveCandidate || liveCandidate.status !== 'approved_queue') return;
+    if (liveCandidate.needsReview || liveCandidate.riskBlocked || liveCandidate.sentAt || liveCandidate.replySentAt) {
+      pauseAssist('该岗位已有发送记录或待核实结果，请先人工核对，不自动重发');
+      return;
+    }
     const greeting = String(liveCandidate?.deliveryGreeting || liveCandidate?.analysis?.greeting || candidate.deliveryGreeting || candidate.analysis?.greeting || '').trim();
     if (!greeting) { pauseAssist('招呼语为空，无法通过 Camoufox 投递，请补充后再试'); return; }
     // BOSS 只需 encryptJobId；非 BOSS 走 Python platform deliver，必须带岗位 url（无 url 服务端拒绝投递）
@@ -2575,6 +2586,7 @@ export default function Workbench() {
       if (useAppStore.getState().autoAssist) requestRunNext();
       return;
     }
+    let sendDispatched = false;
     try {
       deliveryInFlightRef.current = true;
       setApplyStage('open_job');
@@ -2594,71 +2606,107 @@ export default function Workbench() {
         addLog('warn', `已暂停：${candidate.job?.title || '岗位'}（Camoufox 发送未下发，岗位仍在投递队列中）`);
         return;
       }
-      if (useDataStore.getState().pending.find((p) => p.id === candidate.id)?.status !== 'approved_queue') return;
+      const readyCandidate = useDataStore.getState().pending.find((p) => p.id === candidate.id);
+      if (!readyCandidate || readyCandidate.status !== 'approved_queue') return;
+      if (readyCandidate.needsReview || readyCandidate.riskBlocked || readyCandidate.sentAt || readyCandidate.replySentAt) {
+        pauseAssist('该岗位的发送记录已变化，请人工核对，不自动重发');
+        return;
+      }
+      const canAttach = platformSupports(pf, 'attach');
+      sendDispatched = true;
       const result = await camoufoxSend(jobId, greeting, cfx0.os, pf, {
         url: jobUrl,
-        company: candidate.job?.company,
-        recruiterName: candidate.job?.recruiterName,
-        title: candidate.job?.title,
+        company: readyCandidate.job?.company,
+        recruiterName: readyCandidate.job?.recruiterName,
+        title: readyCandidate.job?.title,
+      }, {
+        sendResumeImage: canAttach && Boolean(cfgC.sendResumeImage),
+        sendOnlineResume: canAttach && Boolean(cfgC.sendOnlineResume),
+        resumeImages: canAttach && cfgC.sendResumeImage
+          ? useDataStore.getState().imageResumes.map((r) => ({ name: r.name, data: r.data }))
+          : [],
+        attachmentDelaySeconds: cfgC.attachmentDelaySeconds,
       });
-      // 非 BOSS 平台的「已投递」短路（base.py already 状态机：ok+sent+method 尾缀 -already）：
-      // 必须先于成功分支判定——它也带 sent=true，但那次「成功」是历史投递，
-      // 不该占今天的配额（此前 bug：计成投递成功占用当日名额）。
-      if (pf !== 'boss' && /-already$/.test(String(result.method || ''))) {
-        updatePending(candidate.id, { status: 'opened', error: '此前已投递/已沟通，移入自动沟通队列' });
-        addLog('warn', `检测到非 BOSS 平台「已投递」短路，已移入自动沟通队列：${candidate.job?.title || '岗位'}`);
-        setApplyStage(null);
-        recomputeStats();
-        if (useAppStore.getState().autoAssist) requestRunNext();
-        return;
-      }
-      if (result.ok && result.sent) {
+      const outcome = resolveFirstContactResult(result, pf);
+      if (outcome.kind === 'sent') {
         handleDelivered(candidate.id);
+        if (isCamoufoxStopCode(result.code)) {
+          useSettingsStore.getState().setConfig({ pausedUntil: nextCooldownUntil(useSettingsStore.getState().config, classifyRiskCode(result.code)) });
+          pauseAssist('文字已发送，附件阶段命中风控。已暂停并进入冷却，请人工处理');
+        }
+        if (outcome.attachmentWarnings.length) {
+          const warning = `文字已发送；附件需人工处理：${outcome.attachmentWarnings.join('；')}`;
+          updatePending(candidate.id, { error: warning, retryable: false });
+          addLog('warn', warning);
+          pauseAssist('文字已发送，附件未全部完成。已暂停，请只核对附件，不要重发招呼语');
+        }
         return;
       }
-      const code = result.code ?? null;
-      const msg = result.message || result.error || '投递失败';
-      // 外部网申岗（非 BOSS 平台状态机，code 600 / external=true）：按跳过收口——
-      // 原先会落 failed+暂停，把「平台无法代投」当成了故障。
-      if (result.external === true || code === 600) {
-        updatePending(candidate.id, { status: 'skipped', error: msg });
-        addLog('warn', `已跳过外部网申岗位：${candidate.job?.title || '岗位'}（${msg}）`);
+      if (outcome.kind === 'closed') {
+        const current = useDataStore.getState().pending.find((p) => p.id === candidate.id);
+        if (!current || current.status !== 'approved_queue' || current.needsReview || current.riskBlocked
+          || current.sentAt || current.replySentAt) {
+          setApplyStage(null);
+          pauseAssist('岗位状态已变化，保留最新记录，未按关闭结果覆盖');
+          return;
+        }
+        skipClosedJob(current, outcome.verdict);
+        return;
+      }
+      if (outcome.kind === 'already_contacted' || outcome.kind === 'manual_reply' || outcome.kind === 'external') {
+        const msg = outcome.kind === 'already_contacted'
+          ? '此前已联系，已跳过重复首次招呼'
+          : outcome.kind === 'manual_reply'
+            ? 'HR 已发来消息，请在会话中手动回复，本次未发送首次招呼'
+            : outcome.message;
+        updatePending(candidate.id, { status: 'skipped', error: msg, retryable: false });
+        addLog('warn', `${msg}：${candidate.job?.title || '岗位'}`);
         setApplyStage(null);
         recomputeStats();
         if (useAppStore.getState().autoAssist) requestRunNext();
         return;
       }
-      // 「已建立会话」= 该岗位已与 HR 沟通过（继续沟通入口）：不再按新投递判失败，
-      // 移入「自动沟通」队列（status=opened，AutoChat 接管），不占用今日投递名额。
-      if (/已建立会话|已沟通|继续沟通/.test(msg)) {
-        updatePending(candidate.id, { status: 'opened', error: '已建立会话，移入自动沟通队列' });
-        addLog('warn', `检测到「继续沟通」（已建立会话），已移入自动沟通队列：${candidate.job?.title || '岗位'}`);
+      if (outcome.kind === 'needs_review') {
+        updatePending(candidate.id, {
+          status: 'failed', error: outcome.message, retryable: false,
+          needsReview: true, reviewReason: outcome.reason, riskBlocked: outcome.riskBlocked,
+          diagnostics: buildDiagnostics(applyTraceRef.current, { endAt: Date.now() }),
+        });
+        if (isCamoufoxStopCode(outcome.code)) {
+          useSettingsStore.getState().setConfig({ pausedUntil: nextCooldownUntil(useSettingsStore.getState().config, classifyRiskCode(outcome.code)) });
+        }
+        addLog('warn', `首次投递待核实：${candidate.job?.title || '岗位'}（${outcome.message}）`);
         setApplyStage(null);
         recomputeStats();
-        if (useAppStore.getState().autoAssist) requestRunNext();
+        pauseAssist('投递已暂停：本次发送结果待核实，请在会话中核对，禁止自动重发');
         return;
       }
-      if (isCamoufoxStopCode(code)) {
-        updatePending(candidate.id, { status: 'failed', error: msg, retryable: false, riskBlocked: true, diagnostics: buildDiagnostics(applyTraceRef.current, { endAt: Date.now() }) });
-        addLog('error', `Camoufox 投递命中风控码 ${code}：${msg}。立即暂停并进入冷却，请人工处理，切勿重复重试。`);
-        useSettingsStore.getState().setConfig({ pausedUntil: nextCooldownUntil(useSettingsStore.getState().config, classifyRiskCode(code)) });
-        setApplyStage(null);
-        recomputeStats();
-        pauseAssist(`${msg}。已强制暂停并进入冷却，请人工核对处理。`);
-        return;
+      updatePending(candidate.id, {
+        status: 'failed', error: outcome.message, retryable: outcome.retryable, riskBlocked: outcome.riskBlocked,
+        diagnostics: buildDiagnostics(applyTraceRef.current, { endAt: Date.now() }),
+      });
+      addLog('error', `Camoufox 首次投递失败：${candidate.job?.title || ''}（${outcome.message}）`);
+      if (isCamoufoxStopCode(outcome.code)) {
+        useSettingsStore.getState().setConfig({ pausedUntil: nextCooldownUntil(useSettingsStore.getState().config, classifyRiskCode(outcome.code)) });
       }
-      updatePending(candidate.id, { status: 'failed', error: msg });
-      addLog('error', `Camoufox 投递失败：${candidate.job?.title || ''}（${msg}）`);
       setApplyStage(null);
       recomputeStats();
-      pauseAssist('投递已暂停：Camoufox 投递失败，请人工核对后重试');
+      pauseAssist(outcome.riskBlocked
+        ? '投递已暂停：风控或目标身份冲突，请人工处理，切勿重复重试'
+        : '投递已暂停：首次招呼未完成，请人工核对失败原因');
       return;
     } catch (e: any) {
-      updatePending(candidate.id, { status: 'failed', error: String(e?.message || e) });
-      addLog('error', `Camoufox 投递异常：${e?.message || e}`);
+      const detail = String(e?.message || e);
+      updatePending(candidate.id, {
+        status: 'failed', error: detail, retryable: !sendDispatched,
+        ...(sendDispatched ? { needsReview: true, reviewReason: 'no_bubble' as const } : {}),
+      });
+      addLog('error', `Camoufox 投递异常${sendDispatched ? '，发送结果待核实' : ''}：${detail}`);
       setApplyStage(null);
       recomputeStats();
-      pauseAssist('投递已暂停：Camoufox 投递异常，请人工核对后重试');
+      pauseAssist(sendDispatched
+        ? '投递已暂停：请求已下发但未收到明确结果，请人工核对，禁止自动重发'
+        : '投递已暂停：Camoufox 准备失败，尚未下发发送请求');
       return;
     } finally {
       releaseDelivery(candidate.id, pf);
@@ -4032,7 +4080,7 @@ export default function Workbench() {
                         </div>
                       </div>
                       {p.needsReview && (
-                        <Tooltip title="已点击发送，但页面没有出现可确认的「本次新增己方气泡」。可能已发出，请人工核对后再决定是否重试（不会自动重发）。">
+                        <Tooltip title="发送操作已开始，但没有获得可核实的本次结果。消息可能已发出，请在会话中核对后决定是否重试，不会自动重发。">
                           <Tag color="orange" style={{ margin: 0, flex: '0 0 auto' }}>需人工核对</Tag>
                         </Tooltip>
                       )}

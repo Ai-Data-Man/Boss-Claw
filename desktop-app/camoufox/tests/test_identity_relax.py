@@ -3,7 +3,7 @@
 守住的事实：
   · 602 冲突口径不变（两个完整值明确不等才冲突；截断值不参与冲突判定）；
   · 截断前缀 ≥2 字且 expected 以其开头 → 匹配（放宽）；
-  · job_detail 弹窗形态 + expected 双空 → 放行（入口即强身份证据）；
+  · job_detail 弹窗形态仍需可比身份，expected 双空时拒绝；
   · 聊天页形态（page_url 不含 job_detail）双空 → 仍拒（500 带诊断）；
   · 500 返回体带 identityProbe（读到/期望/页面形态），渲染层据此自查。
   · 「竞争者 PK」类平台通知必须判为系统消息，且不计入 friendCount。
@@ -40,9 +40,11 @@ class IdentityRelaxTests(unittest.TestCase):
         r = srv._chat_target_error({'recruiterName': '张丽丽'}, {'recruiter': '李丽…', 'company': ''})
         self.assertEqual(r.get('code'), 500)
 
-    def test_job_detail_modal_empty_expected_passes(self):
-        self.assertIsNone(srv._chat_target_error(
-            {}, {'recruiter': '', 'company': ''}, page_url='https://www.zhipin.com/job_detail/abc.html'))
+    def test_job_detail_modal_empty_expected_is_rejected(self):
+        result = srv._chat_target_error(
+            {}, {'recruiter': '', 'company': ''}, page_url='https://www.zhipin.com/job_detail/abc.html')
+        self.assertEqual(result['code'], 500)
+        self.assertFalse(result['sent'])
 
     def test_chat_page_empty_expected_still_rejected_with_probe(self):
         r = srv._chat_target_error(

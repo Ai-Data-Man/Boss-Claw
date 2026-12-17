@@ -47,11 +47,15 @@ globalThis.localStorage = {
   removeItem: (key) => memory.delete(key), clear: () => memory.clear(),
 };
 const sends = [];
+let chatResult = null;
 globalThis.window = {
   addEventListener() {}, removeEventListener() {}, dispatchEvent() {}, setTimeout, clearTimeout,
   electron: {
     camoufoxCall: async (action, payload) => {
-      if (action === 'chat') sends.push(payload);
+      if (action === 'chat') {
+        sends.push(payload);
+        if (chatResult) return chatResult;
+      }
       return { ok: true, code: 0, sent: action === 'chat', method: 'browser-chat' };
     },
     notify: async () => ({ ok: true }),
@@ -82,6 +86,8 @@ export { resetDeliveredSinceRest } from './src/lib/bossclaw/deliveryThrottle';
 export { fireAction } from './src/lib/scheduler';
 export { installControlRuntime } from './src/lib/controlRuntime';
 export { buildStatsSnapshot } from './src/lib/bossclaw/statsAggregate';
+export { resolveFirstContactResult } from './src/lib/bossclaw/firstContactResult';
+export { platformSupports } from './src/lib/bossclaw/platforms';
 `,
     },
     bundle: true, platform: 'node', format: 'cjs', outfile: bundle, logLevel: 'silent',
@@ -106,6 +112,7 @@ export { buildStatsSnapshot } from './src/lib/bossclaw/statsAggregate';
       singleJobValidationCompletedAt: now - 1000, betweenJobsSeconds: 15 } });
     M.resetDeliveredSinceRest();
     sends.length = 0;
+    chatResult = null;
     now += 120_000;
   }
   M.installControlRuntime();
@@ -137,6 +144,53 @@ export { buildStatsSnapshot } from './src/lib/bossclaw/statsAggregate';
         assert.notEqual(current('blocked').status, 'watchlisted');
       });
     }
+    await test('待核实岗位不能从单步自动沟通或定时队列旁路重发', async () => {
+      await reset([item('review', 'approved_queue', { needsReview: true, retryable: false })]);
+      A.getState().chatOne(current('review'));
+      await drain();
+      assert.equal(sends.length, 0);
+      assert.equal(A.getState().chatRunning, false);
+      A.getState().start({ consumeQueue: true, maxCount: 1 });
+      await advance(180_000);
+      assert.equal(sends.length, 0);
+      assert.equal(current('review').needsReview, true);
+      assert.equal(A.getState().chatRunning, false);
+    });
+    await test('自动沟通收到未确认气泡时停下并保留待核实，不进入普通重试', async () => {
+      await reset([item('bubble', 'approved')]);
+      chatResult = { ok: false, sent: false, code: 501, needsReview: true, message: '未确认新增文字气泡' };
+      A.getState().chatOne(current('bubble'));
+      await advance(180_000);
+      assert.equal(sends.length, 1);
+      assert.equal(current('bubble').needsReview, true);
+      assert.equal(current('bubble').retryable, false);
+      A.getState().chatOne(current('bubble'));
+      await advance(180_000);
+      assert.equal(sends.length, 1, '再次点沟通不触发第二次发送');
+    });
+    await test('控制桥通用更新不能清除待核实或改写发送证据，普通备注仍可编辑', async () => {
+      await reset([item('protected-review', 'failed', { needsReview: true }), item('protected-sent', 'sent', { sentAt: now - 1000 })]);
+      for (const patch of [{ needsReview: false }, { riskBlocked: false }, { status: 'approved_queue' }, { sentAt: 0 }]) {
+        assert.equal((await dispatch('dataPendingUpdate', { id: 'protected-review', patch })).applied, false);
+      }
+      assert.equal((await dispatch('dataPendingUpdate', { id: 'protected-sent', patch: { status: 'pending' } })).applied, false);
+      assert.equal((await dispatch('dataPendingUpdate', { id: 'protected-review', patch: { userNote: '人工核对中' } })).applied, true);
+      assert.equal(current('protected-review').needsReview, true);
+    });
+    await test('已有发送记录的单步沟通仅巡检，不重复首招且不丢投递历史', async () => {
+      for (const needsReply of [false, true]) {
+        await reset([item('contacted', 'sent', { sentAt: now - 60_000 })]);
+        const sentAt = current('contacted').sentAt;
+        chatResult = { ok: true, checked: true, sent: false, code: 0, needsReply,
+          hrLastMessage: needsReply ? '请介绍一下项目经历' : '', hrHistory: [] };
+        A.getState().chatOne(current('contacted'));
+        await advance(180_000);
+        assert.equal(sends.length, 1);
+        assert.equal(sends[0].mode, 'check', '只有只读会话检查，无auto/reply发送');
+        assert.equal(current('contacted').status, 'sent');
+        assert.equal(current('contacted').sentAt, sentAt);
+      }
+    });
     await test('投递锁在途岗位不可暂存', async () => {
       await reset([item('locked', 'approved_queue')]);
       M.claimDelivery('locked', 'boss');
@@ -414,8 +468,10 @@ export { buildStatsSnapshot } from './src/lib/bossclaw/statsAggregate';
         camoufoxSend: async () => {
           dispatched++;
           if (scenario === 'throw') throw new Error('offline-send-failure');
-          return { ok: true, sent: true };
+          return { ok: true, sent: true, outcome: 'sent', textConfirmed: true };
         },
+        platformSupports: M.platformSupports,
+        resolveFirstContactResult: M.resolveFirstContactResult,
         awaitDeliveryGap: async () => {},
         deliveryAbortRef: { current: scenario === 'cancelled' },
         deliveryInFlightRef: { current: false },
@@ -430,7 +486,14 @@ export { buildStatsSnapshot } from './src/lib/bossclaw/statsAggregate';
       assert.equal(holdResult.ok, false, '准备中岗位拒绝暂存');
       assert.equal(releases, 1);
       assert.equal(dispatched, ['success', 'throw'].includes(scenario) ? 1 : 0);
-      if (scenario !== 'held-during-status') assert.equal(D.getState().watchlistPending('cfx').ok, true, '结束后锁已释放');
+      assert.equal(M.claimDelivery('cfx', 'boss'), true, '结束后共享锁确已释放');
+      M.releaseDelivery('cfx', 'boss');
+      if (scenario === 'throw') {
+        assert.equal(current('cfx').needsReview, true, '请求中断后发送结果待核实');
+        assert.equal(D.getState().watchlistPending('cfx').ok, false, '待核实保护仍生效，不因锁释放而解除');
+      } else if (scenario !== 'held-during-status') {
+        assert.equal(D.getState().watchlistPending('cfx').ok, true, '未发送或成功已由桩处理时可暂存');
+      }
     });
   }
   A.getState().stop();

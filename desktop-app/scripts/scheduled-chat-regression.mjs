@@ -79,7 +79,8 @@ globalThis.window = {
     camoufoxCall: async (action, payload) => {
       if (action === 'chat') {
         chatCalls.push(payload);
-        return chatResults.length ? chatResults.shift() : { ok: true, sent: true, code: 0, method: 'browser-chat' };
+        const result = chatResults.length ? chatResults.shift() : { ok: true, sent: true, code: 0, method: 'browser-chat' };
+        return typeof result === 'function' ? result(payload) : result;
       }
       if (action === 'chatWatch') { chatWatchCalls.push(payload); return { ok: true }; }
       if (action === 'view') {
@@ -272,6 +273,100 @@ const chatRunning = () => useAutoChatStore.getState().chatRunning;
   ok('E8 批量结束', done);
   ok('E8 生成期间关开关 → 回复未发送（无 mode=reply 调用）', !chatCalls.some((c) => c.mode === 'reply'), JSON.stringify(chatCalls.map((c) => c.mode)));
   ok('E8 岗位不被伪造为 sent', pendingOf('p31')?.status !== 'sent', pendingOf('p31')?.status);
+}
+
+// ===== E13 显式关闭仅跳过本岗，无证据失败与历史发送不被改写 =====
+const closedResult = (i, extra = {}) => ({
+  ok: false, sent: false, code: 404, outcome: 'failed', message: '未找到沟通按钮',
+  jobLiveness: { text: '职位已关闭', url: `https://www.zhipin.com/job_detail/J${i}.html` }, ...extra,
+});
+{
+  resetStores();
+  chatResults = [closedResult(51), { ok: true, sent: true, code: 0 }];
+  useDataStore.getState().setPending([mkJob(51), mkJob(52)]);
+  useAutoChatStore.getState().start({ consumeQueue: true, maxCount: 5 });
+  ok('E13 关闭岗位后队列正常结束', await settle(() => !chatRunning()));
+  eq('E13 关闭岗位 skipped 而非 failed', pendingOf('p51')?.status, 'skipped');
+  ok('E13 关闭证据落账且不允许普通重试', pendingOf('p51')?.closedDetectedAt > 0
+    && /职位已关闭/.test(pendingOf('p51')?.closedReason || '') && pendingOf('p51')?.retryable === false);
+  eq('E13 不伪造发送时间', pendingOf('p51')?.sentAt, undefined);
+  eq('E13 下一岗位仍完成首次沟通', pendingOf('p52')?.status, 'sent');
+  eq('E13 每条岗位仅调用一次', chatCalls.length, 2);
+}
+{
+  resetStores();
+  chatResults = [{ ok: false, sent: false, code: 404, message: '未找到沟通按钮' }];
+  useDataStore.getState().setPending([mkJob(53)]);
+  useAutoChatStore.getState().start({ consumeQueue: true, maxCount: 5 });
+  ok('E14 无关闭证据运行正常结束', await settle(() => !chatRunning()));
+  eq('E14 未知缺入口仍是 failed', pendingOf('p53')?.status, 'failed');
+  eq('E14 不伪造关闭证据', pendingOf('p53')?.closedDetectedAt, undefined);
+}
+{
+  resetStores();
+  const history = { ...mkJob(54), status: 'sent', sentAt: BASE - 20_000 };
+  chatResults = [closedResult(54)];
+  useDataStore.getState().setPending([history]);
+  useAutoChatStore.getState().chatOne(history);
+  ok('E15 历史岗位只读检查正常结束', await settle(() => !chatRunning()));
+  eq('E15 只读检查仍用 check 模式', chatCalls[0]?.mode, 'check');
+  eq('E15 已关闭不把既有 sent 降成 skipped', pendingOf('p54')?.status, 'sent');
+  eq('E15 保留原始投递时间', pendingOf('p54')?.sentAt, history.sentAt);
+}
+for (const code of [35, 501, 602]) {
+  resetStores();
+  chatResults = [closedResult(55, { code, needsReview: code === 501, conflict: code === 602 })];
+  useDataStore.getState().setPending([mkJob(55), mkJob(56)]);
+  useAutoChatStore.getState().start({ consumeQueue: true, maxCount: 5 });
+  ok(`E16 ${code} 安全停止`, await settle(() => !chatRunning()));
+  eq(`E16 ${code} 不归正常关闭`, pendingOf('p55')?.status, 'failed');
+  eq(`E16 ${code} 后续岗位仍在队列`, pendingOf('p56')?.status, 'approved_queue');
+  eq(`E16 ${code} 不写关闭时间`, pendingOf('p55')?.closedDetectedAt, undefined);
+}
+for (const contacted of [false, true]) {
+  resetStores({ hrAutoReply: true });
+  const item = { ...mkJob(57), status: contacted ? 'sent' : 'approved',
+    ...(contacted ? { sentAt: BASE - 20_000 } : {}) };
+  chatResults = [
+    { ok: false, sent: false, code: 700, needsReply: true, hrLastMessage: '发我一份简历看看',
+      hrHistory: [{ fromHr: true, text: '发我一份简历看看' }], conversationName: '招聘57', conversationCompany: '公司57' },
+    closedResult(57),
+  ];
+  useDataStore.getState().setPending([item]);
+  useAutoChatStore.getState().chatOne(item);
+  ok(`E17 reply准备遇关闭后正常结束 contacted=${contacted}`, await settle(() => !chatRunning()));
+  eq(`E17 真正尝试过 reply 准备 contacted=${contacted}`, chatCalls.at(-1)?.mode, 'reply');
+  eq(`E17 关闭不覆盖历史 sent contacted=${contacted}`, pendingOf('p57')?.status, contacted ? 'sent' : 'skipped');
+  eq(`E17 不记录回复成功指纹 contacted=${contacted}`, pendingOf('p57')?.hrRepliedFingerprint, undefined);
+  eq(`E17 不伪造回复时间 contacted=${contacted}`, pendingOf('p57')?.replySentAt, undefined);
+  ok(`E17 不误报发送失败待重试 contacted=${contacted}`, !/下一轮会重新尝试发送/.test(chatLogText()));
+}
+
+for (const reply of [false, true]) {
+  for (const change of [
+    { status: 'sent', sentAt: BASE - 10_000 },
+    { status: 'failed', needsReview: true, retryable: false, error: '人工核对中' },
+    { status: 'sent', sentAt: BASE - 10_000, needsReview: true, retryable: false, error: '人工保留的发送事实' },
+    { status: 'failed', riskBlocked: true, retryable: false, error: '人工处理风险中' },
+    { status: 'pending' },
+  ]) {
+    resetStores({ hrAutoReply: true });
+    const changedWhileWaiting = () => {
+      useDataStore.getState().updatePending('p58', change);
+      return closedResult(58);
+    };
+    chatResults = reply ? [
+      { ok: false, sent: false, code: 700, needsReply: true, hrLastMessage: '发我一份简历看看',
+        hrHistory: [{ fromHr: true, text: '发我一份简历看看' }], conversationName: '招聘58', conversationCompany: '公司58' },
+      changedWhileWaiting,
+    ] : [changedWhileWaiting];
+    useDataStore.getState().setPending([mkJob(58)]);
+    useAutoChatStore.getState().chatOne(pendingOf('p58'));
+    const label = `reply=${reply} ${JSON.stringify(change)}`;
+    ok(`E18 等待期间修改后正常收口 ${label}`, await settle(() => !chatRunning()));
+    for (const [key, value] of Object.entries(change)) eq(`E18 保留最新 ${key} ${label}`, pendingOf('p58')?.[key], value);
+    eq(`E18 旧关闭结果不覆盖最新状态 ${label}`, pendingOf('p58')?.closedDetectedAt, undefined);
+  }
 }
 
 // ===== E9 setWatch 关闭态拒启（store 层门控，覆盖 UI 外入口）=====

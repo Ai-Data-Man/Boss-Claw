@@ -758,7 +758,7 @@ export default function AutoChat() {
                                 跳过
                               </Button>
                             )}
-                            {p.status === 'failed' && !p.riskBlocked && (
+                            {p.status === 'failed' && !p.riskBlocked && !p.needsReview && !p.sentAt && !p.replySentAt && (
                               <Button
                                 size="small"
                                 icon={<ReloadOutlined />}

@@ -24,6 +24,10 @@ const scriptsDir = join(root, 'scripts');
 /** 纯逻辑回归（顺序即执行顺序：先静态守卫，再领域逻辑，最后 IO/解析） */
 const SUITES = [
   'ipc-channel-parity.mjs',
+  // Python 未定义名守卫，覆盖合并误删 header_identity 赋值的回归。
+  'py-undefined-names-regression.mjs',
+  // 一键投递的首次招呼闭环与结果落账，不发送真实消息。
+  'first-contact-regression.mjs',
   // A1~A7 事故级修复：出站闸门 / 相关性闸门 / 登录三态 / 采集核验 / 定时守卫 / 控制桥确认审计
   'accident-fixes-regression.mjs',
   // 止血四件：平台参数透传 / 隐身登录归因 / 首页成功率口径 / 开机自启回读

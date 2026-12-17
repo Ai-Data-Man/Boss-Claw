@@ -52,8 +52,8 @@ try {
     /def _identity_matches/.test(pySrc) && /_identity_matches\(exp_key/.test(pySrc));
   ok('U2 500 返回体带 identityProbe 诊断',
     /"identityProbe": probe/.test(pySrc) && /"expectedRecruiter"/.test(pySrc));
-  ok('U2 job_detail 弹窗 + 期望双空放行（入口即强证据）',
-    /on_job_detail and not exp_name and not exp_company:/.test(pySrc));
+  ok('U2 不借 job_detail 入口绕过空身份校验（行为见 Python chat_context/first_contact）',
+    !/on_job_detail and not exp_name and not exp_company:/.test(pySrc));
   ok('U2 发送链路传 page_url（否则弹窗形态拿不到入口证据）',
     /page_url=target_page\.url/.test(pySrc));
   ok('U2 602 冲突口径未变（仍只认两个完整值明确不等）',
@@ -312,8 +312,8 @@ try {
     && /watchCycle[\s\S]{0,500}hrAutoReply === false/.test(acSrc));
   ok('U19 生成期间关开关 → 已生成回复不再发送',
     /生成期间已关闭「HR 回复自动跟聊」/.test(acSrc));
-  ok('U19 HR 已回复但开关关闭 → 转人工（skipped + 提醒，不补发招呼语）',
-    /hrAutoReply === false\)[\s\S]{0,900}status: 'skipped',[\s\S]{0,300}不自动跟聊/.test(acSrc)
+  ok('U19 HR 已回复但开关关闭转人工并提醒，已投历史保留（行为见 scheduled-chat/watchlist）',
+    acSrc.includes('HR 已回复：按设置不自动跟聊，请在会话中手动处理')
     && /notifyHrReply\(/.test(acSrc));
   ok('U19 页面上有总开关，关掉即停监听',
     /HR 回复自动跟聊/.test(pages.AutoChat) && /if \(!v\) setWatch\(false\)/.test(pages.AutoChat));
