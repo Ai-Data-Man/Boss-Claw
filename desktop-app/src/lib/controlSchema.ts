@@ -145,7 +145,7 @@ export const ACTION_SPECS: Record<string, ActionSpec> = {
   conversationList: { action: 'conversationList', risk: 'read', summary: '跟聊会话列表（仅元数据：键 / 公司 / 岗位 / 消息数，不含正文）', params: { limit: 'number?', offset: 'number?' } },
   conversationRead: { action: 'conversationRead', risk: 'read', summary: '按会话键分页读取双方消息与事件（外部 Agent 接管跟聊用）', params: { key: 'string', cursor: 'string?', limit: 'number?' } },
 
-  statsExport: { action: 'statsExport', risk: 'read', summary: '返回统计汇总 / 明细 CSV / 报表 HTML 文本（不落盘）', params: { range: 'string，7d | 30d | all', kind: 'string，summary | detail | report' } },
+  statsExport: { action: 'statsExport', risk: 'read', summary: '返回统计汇总 / 明细 CSV / 报表 HTML 文本（不落盘）', params: { range: 'string，today | 7d | 30d | all | custom', kind: 'string，summary | detail | report', axis: 'string，created（按加入时间，默认）| sent（按投递时间）', from: 'string，range=custom 时必填，起始日 YYYY-MM-DD', to: 'string，range=custom 时必填，结束日 YYYY-MM-DD（含当天）' } },
 };
 
 export interface ControlSchema {

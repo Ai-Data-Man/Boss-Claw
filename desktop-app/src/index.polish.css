@@ -1341,10 +1341,65 @@ html[data-theme='dark'] .badge-failed {
   }
 }
 
+/* ---- 数据统计：时间范围 + 选岗依据工具栏 ----
+   独立成行、不与页头导出按钮共处一行（页头塞两组控件会把按钮挤截断）；
+   窄宽度自动换行，范围说明靠右并在需要时折行。 */
+.stats-scope-bar { margin-bottom: 20px; }
+.stats-scope-bar__row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 12px;
+  min-width: 0;
+}
+.stats-scope-bar__label {
+  font-size: 12px;
+  color: var(--fg-subtle);
+  white-space: nowrap;
+}
+.stats-scope-bar__hint {
+  margin-left: auto;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--fg-subtle);
+  overflow-wrap: anywhere;
+}
 
-
-
-
-
-
-
+/* ---- 数据统计：可下钻的计数点与明细抽屉 ----
+   凡是岗位计数的元素都可点开看明细；统一用手型指针 + 悬停提亮 + 键盘焦点环示意可点。 */
+.hbar--link,
+.top-item--link,
+.stat-card--link,
+.summary-row--link { cursor: pointer; }
+.hbar--link:hover,
+.top-item--link:hover,
+.stat-card--link:hover { filter: brightness(1.06); }
+.hbar--link:focus-visible,
+.top-item--link:focus-visible,
+.stat-card--link:focus-visible,
+.summary-row--link:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+.summary-row--link:hover b { text-decoration: underline; }
+.stats-table tr.stats-row--link { cursor: pointer; }
+.stats-table tr.stats-row--link:hover td { background: var(--bg-elevated); }
+.stats-drill-title { display: inline-flex; align-items: baseline; gap: 10px; min-width: 0; }
+.stats-drill-count { font-size: 12px; font-weight: 400; color: var(--fg-subtle); white-space: nowrap; }
+.stats-drill-hint { margin: 0 0 12px; font-size: 12px; color: var(--fg-subtle); }
+.stats-drill-list { display: flex; flex-direction: column; gap: 10px; }
+.stats-drill-item {
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.stats-drill-item__head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.stats-drill-item__title { min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+.stats-drill-item__meta { margin-top: 4px; font-size: 12px; color: var(--fg-subtle); overflow-wrap: anywhere; }
+.stats-drill-item__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+.stats-drill-item__times { min-width: 0; font-size: 12px; color: var(--fg-subtle); overflow-wrap: anywhere; }

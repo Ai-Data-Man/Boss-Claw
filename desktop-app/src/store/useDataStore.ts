@@ -249,7 +249,12 @@ export const useDataStore = create<DataState>()(
         const reason = watchlistBlockReason(item, isDeliveryClaimed(id, item?.job?.platform));
         if (reason) return { ok: false, message: reason };
         if (item!.status === 'watchlisted') return { ok: true, message: '该岗位已在关注暂存区' };
-        set((s) => ({ pending: s.pending.map((p) => p.id === id ? { ...p, status: 'watchlisted' as const } : p) }));
+        // watchlistedAt 只在首次暂存时写、放行后保留：统计页据此算出「关注已投」
+        set((s) => ({
+          pending: s.pending.map((p) =>
+            p.id === id ? { ...p, status: 'watchlisted' as const, watchlistedAt: p.watchlistedAt ?? Date.now() } : p
+          ),
+        }));
         get().recomputeStats();
         return { ok: true, message: '已移入关注暂存，不会自动投递' };
       },
@@ -264,6 +269,9 @@ export const useDataStore = create<DataState>()(
         }
         set((s) => ({ pending: s.pending.map((p) => p.id === id ? {
           ...p, status: target, approvedAt: target === 'approved_queue' ? Date.now() : undefined,
+          // 标记引入之前就在暂存区的岗位没有 watchlistedAt：放行时补记（时间取放行时刻），
+          // 否则这批岗位投出后永远进不了「关注已投」
+          watchlistedAt: p.watchlistedAt ?? Date.now(),
           error: '', retryable: undefined,
         } : p) }));
         get().recomputeStats();

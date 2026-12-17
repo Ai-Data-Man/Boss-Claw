@@ -217,8 +217,8 @@ export const controlTools = [
       '  - 模块级（简历中心/定制简历/方向/任务）：profileRebuild{ }（重建职业画像）｜' +
       'resumeTailor{job, saveTo?:none|greetings|resume}（定制简历；saveTo 缺省 none 仅返回不落盘，resume 会追加定制章节到简历）｜' +
       'greetingsAppend{items}｜directionPlanRebuild{ }｜directionItem{id,patch{enabled?,priority?}}｜tasksGenerate{ }（按方向重建任务卡片，不投递；**保留 cr_ 采集任务**，与首页「新建任务」同口径）\n' +
-      '  - 数据统计导出（**只读**，与统计页同源口径）：statsExport{range?:"7d"|"30d"|"all", kind?:"summary"|"detail"|"report"}\n' +
-      '    （返回 filename 与 content 文本，不落盘、不弹保存对话框 —— 落盘必须由人工在应用内完成；detail 已剔除会话 token 与招呼语正文）\n' +
+      '  - 数据统计导出（**只读**，与统计页同源口径）：statsExport{range?:"today"|"7d"|"30d"|"all"|"custom", axis?:"created"|"sent", from?, to?, kind?:"summary"|"detail"|"report"}\n' +
+      '    （axis=created 按岗位加入时间选岗（默认），sent 按投递成功时间选岗；range=custom 须给 from / to（YYYY-MM-DD，含结束日）；返回 filename 与 content 文本，不落盘、不弹保存对话框 —— 落盘必须由人工在应用内完成；detail 已剔除会话 token 与招呼语正文）\n' +
       '  - 跟聊会话记录（**只读**，外部 Agent 接管）：conversationList{limit?,offset?}（列表元数据：键/公司/岗位/消息数，不含正文）｜' +
       'conversationRead{key,cursor?,limit?}（按键 + 游标分页读双方消息与事件；消息带来源 source：key/external/local/manual/unknown/hr）\n' +
       '主进程动作：focusWindow / minimize / maximize / windowState / reloadRenderer / openDevTools / screenshot: {}',
