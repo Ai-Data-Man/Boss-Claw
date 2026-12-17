@@ -411,15 +411,17 @@ if (process.argv.includes('--python')) {
         }
       }
     }
-    for (const name of ['test_first_contact.py', 'test_chat_context.py', 'test_identity_relax.py']) {
+    for (const name of ['test_first_contact.py', 'test_chat_context.py', 'test_identity_relax.py', 'test_browser_identity.py', 'test_native_zoom.py']) {
       await test(`Python 离线 ${name}`, () => {
         const result = spawnSync(python, ['-I', '-m', 'unittest', 'discover', '-s', join(root, 'camoufox/tests'), '-p', name, '-v'], {
           cwd: root, env, encoding: 'utf8', windowsHide: true, timeout: 120_000,
         });
         const output = `${result.stdout || ''}${result.stderr || ''}`;
         if (result.status !== 0) process.stderr.write(output);
+        else if (/\bskipped=/.test(output)) console.log(`${name}: 存在跳过项\n${output.trim()}`);
         else console.log(`${name}: ${/Ran \d+ tests?/.exec(output)?.[0] || '已执行'}，通过`);
         assert.equal(result.status, 0, `${name} exit=${result.status}${result.signal ? `/${result.signal}` : ''}`);
+        assert.ok(!/\bskipped=/.test(output), `${name} 有未执行用例，显式 Python 专项不能视为验证通过`);
       });
     }
   }

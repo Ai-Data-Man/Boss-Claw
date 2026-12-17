@@ -127,6 +127,8 @@ class BrowserIdentityTest(unittest.TestCase):
             self.assertTrue(c.get('persistent_context'))
             self.assertEqual(c.get('fingerprint'), FAKE_FP, '两次启动必须使用同一套指纹')
             self.assertNotIn('os', c, '传了固定指纹就不该再传 os（两者会互相矛盾）')
+            self.assertEqual(c.get('firefox_user_prefs'), {'browser.zoom.siteSpecific': False},
+                             '自动操作不能加载历史站点缩放，否则 Camoufox 输入坐标与 DOM 坐标不一致')
 
     def test_platforms_do_not_share_profile(self):
         with common.open_browser(platform='boss'):
@@ -149,6 +151,8 @@ class BrowserIdentityTest(unittest.TestCase):
             self.assertFalse(Path(used).exists(), '降级用的一次性 profile 必须用完即删')
             self.assertEqual(_FakeCamoufox.calls[-1]['fingerprint'], FAKE_FP,
                              '降级后指纹仍须固定，否则登录态照样失效')
+            self.assertEqual(_FakeCamoufox.calls[-1]['firefox_user_prefs'], {'browser.zoom.siteSpecific': False},
+                             '锁冲突的临时 profile 同样不能继承站点缩放')
         finally:
             lock.release()
 
@@ -158,6 +162,8 @@ class BrowserIdentityTest(unittest.TestCase):
             with common.open_browser(platform='boss') as page:
                 self.assertIsNotNone(page)
         self.assertEqual(len(_FakeCamoufox.calls), 2, 'persistent 启动失败应重试一次临时 profile')
+        self.assertEqual(_FakeCamoufox.calls[-1]['firefox_user_prefs'], {'browser.zoom.siteSpecific': False},
+                         '备用 profile 必须保留相同的输入坐标设置')
         used = _FakeCamoufox.calls[-1]['user_data_dir']
         self.assertNotEqual(used, str(common.profile_dir('boss')))
         self.assertFalse(Path(used).exists())

@@ -506,7 +506,10 @@ def open_browser(os_name: str | None = None, headless: bool = False, platform: s
         raise RuntimeError(kernel.get("message") or "隐身引擎未就绪：请先安装 Camoufox 内核")
 
     key = _platform_key(platform)
-    base: dict = {"humanize": True, "block_images": False}
+    # 持久 profile 的站点缩放会让 Camoufox 原生输入坐标偏移（70% 时实测偏移约 1/0.7）。
+    # 本应用的采集、投递、查看和登录窗口统一用默认缩放，不删除站点缩放记录或登录资料。
+    base: dict = {"humanize": True, "block_images": False,
+                  "firefox_user_prefs": {"browser.zoom.siteSpecific": False}}
     identity = load_identity(key, os_name)
     if identity:
         # 指纹自带 OS，不能再传 os（两者不一致会让 Camoufox 内部形象自相矛盾）

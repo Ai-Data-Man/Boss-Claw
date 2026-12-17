@@ -779,6 +779,66 @@ def _risk_text_hit(page) -> str:
         return ''
 
 
+def _boss_login_error(page, ready_timeout_ms: int = 12000) -> dict | None:
+    """登录与页面就绪分别判定：空壳和缺参响应不能证明未登录。"""
+    def page_error():
+        risk = _risk_text_hit(page)
+        path = urlparse(str(page.url or '')).path.lower()
+        if risk or 'verify' in path or 'security-check' in path:
+            return {'ok': False, 'code': 35, 'sent': False,
+                    'message': f'检测到验证或访问受限（{risk or path}），已停止，请人工核对'}
+        return None
+
+    error = page_error()
+    if error:
+        return error
+    path = urlparse(str(page.url or '')).path.lower()
+    if path.endswith('/security.html'):
+        # 只等待页面自身跳转，不点击验证控件、不换端点；「请稍候」不等于人工验证码。
+        try:
+            page.wait_for_function("""() => !location.pathname.endsWith('/security.html') ||
+                /安全验证|请完成验证|验证码|访问过于频繁|账号异常/.test(document.body?.innerText || '')""",
+                timeout=ready_timeout_ms)
+        except Exception:
+            error = page_error()
+            return error or {'ok': False, 'code': 500, 'sent': False,
+                             'message': '页面尚未就绪：自动检查过渡页未结束，尚未发送，请人工查看页面状态'}
+        error = page_error()
+        if error:
+            return error
+    try:
+        logged_in = page.evaluate("""() => !!document.querySelector('.nav-resume-box') ||
+            !!document.querySelector('[ka*="resume"]') || document.body.innerText.includes('在线简历')""")
+        if logged_in:
+            return None
+        identity = page.evaluate("""async () => {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 8000);
+            try {
+                const r = await fetch('/wapi/zpuser/wap/getUserInfo.json', {
+                    credentials: 'include', headers: {'X-Requested-With': 'XMLHttpRequest'}, signal: controller.signal
+                }).then(response => response.json());
+                return {code: r.code, message: r.message || r.msg || '',
+                    hasData: !!r.zpData && typeof r.zpData === 'object' && Object.keys(r.zpData).length > 0};
+            } catch { return {code: null}; }
+            finally { clearTimeout(timer); }
+        }""") or {}
+    except Exception:
+        identity = {}
+    error = page_error()
+    if error:
+        return error
+    code = identity.get('code')
+    if code == 0 and identity.get('hasData'):
+        return None
+    if code in (31, 32, 35, 36, 37, 38):
+        return {'ok': False, 'code': code, 'sent': False,
+                'message': '未登录 BOSS，请先扫码登录' if code == 31 else
+                    f"BOSS 登录预检命中限制码 {code}：{identity.get('message') or '请人工核对'}"}
+    return {'ok': False, 'code': 500, 'sent': False,
+            'message': f'登录状态未能核实（响应码 {code}），尚未发送；不能据此判定未登录，请检查页面加载情况'}
+
+
 # 首次沟通弹窗（.startchat-content）只有 editor + 发送按钮，没有消息列表/头部；
 # 它仍是「当前岗位立即沟通入口」打开的明确会话形态，允许作为变换后的聊天面板，
 # 但要求页面只有唯一可见弹窗、唯一编辑器，身份只从限定格式的标题解析。
@@ -1507,6 +1567,7 @@ def _enter_chat(page, timeout: int = 28):
     no_btn = 0
     first_dialog_opened = False
     while time.time() < deadline:
+        waiting_chat = False
         # 1) 输入框已就绪 → 命中
         for p in _all_pages(page):
             if p not in chat_pages:
@@ -1533,6 +1594,13 @@ def _enter_chat(page, timeout: int = 28):
                 if _chat_form(p) == 'dialog' and (p is not page or not first_dialog_opened):
                     return None, {'code': 500, 'message': '无法核实首次沟通弹窗来自当前岗位入口，已停止发送'}
                 return p, inp
+            if _is_chat_url(p.url):
+                waiting_chat = True
+        if waiting_chat:
+            # 已交接到聊天页，入口按钮消失是正常现象；等待同页编辑器，不回头查岗位按钮。
+            no_btn = 0
+            human_sleep(0.55, 0.4, 0.25)
+            continue
         # 2) 外部网申岗位 → 跳过
         if _external_apply_hit(page):
             return None, {"code": 600, "external": True, "message": "该岗位为外部网申，无法在 BOSS 聊天中自动沟通，跳过"}
@@ -2084,50 +2152,19 @@ def _chat_flow(job_id: str, greeting: str, os_name: str | None = None,
         page.goto("https://www.zhipin.com/web/geek/job?query=Python&city=101010100&page=1",
                   wait_until="domcontentloaded", timeout=30000)
         human_sleep(2.8, 0.3, 1.5)
-        if "verify" in page.url:
-            return {"ok": False, "code": 35, "message": "需要人工安全验证", "sent": False}
-        if "security-check" in page.url:
-            log('⚠️', '会话页触发安全检查，等待…')
-            human_sleep(7.5, 0.3, 5.0)
-        risk = _risk_text_hit(page)
-        if risk:
-            return {"ok": False, "code": 35, "message": f"检测到安全验证/访问受限（{risk}），已暂停，请人工完成验证", "sent": False}
-
-        # Step 2: 登录态检测（页面 DOM + card API 探测）
-        login_ok = False
-        try:
-            check = page.evaluate("""
-                () => !!document.querySelector('.nav-resume-box') ||
-                      !!document.querySelector('[ka*="resume"]') ||
-                      document.body.innerText.includes('在线简历')
-            """)
-            login_ok = bool(check)
-        except Exception:
-            login_ok = False
-        if not login_ok:
-            try:
-                card = page.evaluate(
-                    "({jid}) => fetch('/wapi/zpgeek/job/card.json?encryptJobId=' + encodeURIComponent(jid), {credentials: 'include', headers: {'X-Requested-With': 'XMLHttpRequest'}}).then(r => r.json()).catch(e => ({error: e.message}))",
-                    {"jid": job_id},
-                )
-                if card.get('code') == 0:
-                    login_ok = True
-            except Exception:
-                pass
-        if not login_ok:
-            log('🚫', '未登录：请先在「自动沟通」页执行扫码登录')
-            return {"ok": False, "code": 31, "message": "未登录 BOSS，请先扫码登录", "sent": False}
+        # Step 2: 登录态与页面就绪分别核实，岗位接口缺参不作为未登录证据。
+        login_error = _boss_login_error(page)
+        if login_error:
+            return login_error
 
         # Step 3: 打开岗位详情页
         page.goto(f"https://www.zhipin.com/job_detail/{job_id}.html",
                   wait_until="domcontentloaded", timeout=30000)
         # 打开岗位页后随机停留，模拟真人阅读岗位内容再继续
         human_sleep(4.5, 0.35, 2.5)
-        if "verify" in page.url:
-            return {"ok": False, "code": 35, "message": "需要人工安全验证", "sent": False}
-        risk = _risk_text_hit(page)
-        if risk:
-            return {"ok": False, "code": 35, "message": f"检测到安全验证/访问受限（{risk}），已暂停，请人工完成验证", "sent": False}
+        login_error = _boss_login_error(page)
+        if login_error:
+            return login_error
         # 外部网申岗位 → 跳过（对齐 job-claw externalApplicationInfo；配合优先级 -6000）
         if _external_apply_hit(page):
             save_cookies(page.context)
