@@ -61,7 +61,9 @@ document.querySelector('#send-message').onclick = () => {
   const mode = BUBBLE;
   if (mode !== 'none') {
     const li = document.createElement('li'); li.className = 'message-item item-myself';
-    li.innerHTML = '<div class="text"><span></span></div>';
+    li.innerHTML = mode === 'delivery'
+      ? '<div class="message-content"><div class="text"><i class="message-status status-delivery">送达</i><p><span class="text-content"></span></p></div></div>'
+      : '<div class="text"><span></span></div>';
     li.querySelector('span').textContent = mode === 'partial' ? text.slice(0, -5) : text;
     document.querySelector('.im-list').appendChild(li);
     document.querySelector('#chat-input').value = '';
@@ -536,6 +538,65 @@ class ChatContextRegression(unittest.TestCase):
         }""", GREETING)
         self.assertEqual(server._outgoing_message_fingerprints(self.page), before)
         self.assertFalse(server._confirm_message(self.page, GREETING, before, timeout_ms=80))
+
+    def test_delivery_status_is_not_part_of_outgoing_body(self):
+        self.page.set_content(instrumented_chat(bubble='delivery'))
+        self.assertIsNotNone(server._find_chat_input(self.page))
+        before = server._outgoing_message_fingerprints(self.page)
+        self.page.locator('#chat-input').fill(GREETING)
+        self.page.locator('#send-message').click()
+        bodies = {server._fp_body(fp) for fp in server._outgoing_message_fingerprints(self.page)}
+        self.assertIn(GREETING, bodies)
+        self.assertNotIn('送达 ' + GREETING, bodies)
+        self.assertTrue(server._confirm_message(self.page, GREETING, before, timeout_ms=3600))
+
+    def test_delivery_status_change_does_not_change_message_fingerprint(self):
+        self.page.set_content(instrumented_chat(bubble='delivery'))
+        self.assertIsNotNone(server._find_chat_input(self.page))
+        self.page.locator('#chat-input').fill(GREETING)
+        self.page.locator('#send-message').click()
+        before = server._outgoing_message_fingerprints(self.page)
+        self.page.locator('.message-status').evaluate("el => el.textContent = '已读'")
+        self.assertEqual(server._outgoing_message_fingerprints(self.page), before)
+        self.assertFalse(server._confirm_message(self.page, GREETING, before, timeout_ms=80))
+
+    def test_delivery_status_body_text_is_preserved_and_not_substring_matched(self):
+        text = '送达内容是业务正文，' + GREETING + '请补充完整信息。'
+        self.page.set_content(instrumented_chat(bubble='delivery'))
+        self.assertIsNotNone(server._find_chat_input(self.page))
+        before = server._outgoing_message_fingerprints(self.page)
+        self.page.locator('#chat-input').fill(text)
+        self.page.locator('#send-message').click()
+        bodies = {server._fp_body(fp) for fp in server._outgoing_message_fingerprints(self.page)}
+        self.assertIn(text, bodies)
+        self.assertFalse(server._confirm_message(self.page, GREETING, before, timeout_ms=80))
+
+    def test_failed_or_sending_status_is_not_removed_as_delivery_confirmation(self):
+        for status in ['发送失败', '发送中', '重试']:
+            with self.subTest(status=status):
+                self.page.set_content(instrumented_chat(bubble='delivery'))
+                self.assertIsNotNone(server._find_chat_input(self.page))
+                before = server._outgoing_message_fingerprints(self.page)
+                self.page.locator('#chat-input').fill(GREETING)
+                self.page.locator('#send-message').click()
+                self.page.locator('.message-status').evaluate(' (el, text) => el.textContent = text', status)
+                self.assertEqual(server._match_new_bubble(
+                    server._outgoing_message_fingerprints(self.page), before, GREETING), [])
+
+    def test_two_first_contacts_with_delivery_badges_each_send_once_and_confirm(self):
+        for job_id in ['offline-first', 'offline-second']:
+            with self.offline_greeting(bubble='delivery'):
+                result = server.first_contact_greeting(job_id, GREETING, expected=EXPECTED)
+            self.assertEqual(result['outcome'], 'sent', result)
+            self.assertTrue(result['textConfirmed'])
+            self.assertEqual(self.page.evaluate('Number(document.body.dataset.sendCount)'), 1)
+
+    def test_first_contact_delivery_status_confirms_without_second_send(self):
+        with self.offline_greeting(bubble='delivery'):
+            result = server.first_contact_greeting('offline-job', GREETING, expected=EXPECTED)
+        self.assertEqual(result['outcome'], 'sent', result)
+        self.assertTrue(result['textConfirmed'])
+        self.assertEqual(self.page.evaluate('Number(document.body.dataset.sendCount)'), 1)
 
     def test_partial_greeting_bubble_is_not_complete_confirmation(self):
         self.page.set_content(instrumented_chat(bubble='partial'))

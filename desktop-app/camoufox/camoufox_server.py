@@ -1037,7 +1037,13 @@ def _outgoing_message_fingerprints(page) -> set:
             let count = 0;
             for (const el of all) {
                 if (el.closest('.item-friend,.message-friend,[class*="incoming"],[class*="message-received"]')) continue;
-                const t = (el.textContent || '').trim().replace(/[\\u200b-\\u200d\\ufeff\\u2060]/g, ' ').replace(/\\s+/g, ' ');
+                const body = el.cloneNode(true);
+                // BOSS 把「送达/已读」放在 .text 内，属于状态而非消息正文。
+                // 只剔除已知状态节点；发送中、失败和正文中的同名字样仍参与全文核验。
+                for (const status of body.querySelectorAll('.message-status')) {
+                    if (/^(送达|已读|未读)$/.test((status.textContent || '').trim())) status.remove();
+                }
+                const t = (body.textContent || '').trim().replace(/[\\u200b-\\u200d\\ufeff\\u2060]/g, ' ').replace(/\\s+/g, ' ');
                 if (t.length < 2 || t.length > 900) continue;
                 const r = el.getBoundingClientRect();
                 if (!r || r.width <= 0) continue;
