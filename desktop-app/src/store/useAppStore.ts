@@ -105,6 +105,14 @@ interface AppState {
   platformLogins: PlatformLogins;
   sidebarCollapsed: boolean;
   /**
+   * 工作台「搜索/采集」的平台多选（用户选择，持久化；null = 从未选过，读方回退默认）。
+   * 此前是 Workbench 组件 useState，应用一重启就回落成仅首个启用平台，勾选静默丢失。
+   * 读方必须经 sanitizeSelectedPlatforms 净化（平台可能在其后被禁用）；
+   * 它是用户选择而非运行时探测值，故随本键持久化，不进 partialize 排除清单。
+   */
+  workbenchPlatforms: JobPlatform[] | null;
+  setWorkbenchPlatforms: (v: JobPlatform[]) => void;
+  /**
    * 首次启动的「请把使用说明读完」弹窗是否已处理过（看过就算，不询问是否真读完）。
    * 持久化：只在第一次启动出现一次，关掉或点「去读文档」后置 true。
    */
@@ -174,6 +182,8 @@ export const useAppStore = create<AppState>()(
         bossRisk: null,
         platformLogins: Object.fromEntries(PLATFORM_IDS.map((p) => [p, null])) as PlatformLogins,
         sidebarCollapsed: false,
+        workbenchPlatforms: null,
+        setWorkbenchPlatforms: (v) => set({ workbenchPlatforms: v }),
         docIntroSeen: false,
         markDocIntroSeen: () => set({ docIntroSeen: true }),
         engineStatus: 'stopped',

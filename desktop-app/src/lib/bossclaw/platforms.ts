@@ -255,6 +255,33 @@ export function sortedEnabledPlatforms(
 }
 
 /**
+ * 净化「工作台平台多选」的持久化取值（存储边界输入防御）：
+ * 非法/已禁用平台剔除、去重、按平台优先级排稳定次序（多选时采集按此顺序串行）；
+ * 空值回填首个启用平台（与从未选择过的默认一致）。
+ */
+export function sanitizeSelectedPlatforms(
+  stored: unknown,
+  config: { platforms?: Record<JobPlatform, { enabled?: boolean; priority?: number }> } | null | undefined,
+): JobPlatform[] {
+  const first = sortedEnabledPlatforms(config)[0];
+  const fallback: JobPlatform[] = first ? [first] : ['boss'];
+  if (!Array.isArray(stored)) return fallback;
+  const seen = new Set<JobPlatform>();
+  for (const p of stored) {
+    if (typeof p === 'string' && PLATFORM_IDS.includes(p as JobPlatform) && platformEnabled(config, p as JobPlatform)) {
+      seen.add(p as JobPlatform);
+    }
+  }
+  if (!seen.size) return fallback;
+  return [...seen].sort((a, b) => {
+    const pa = platformPriority(config, a);
+    const pb = platformPriority(config, b);
+    if (pa !== pb) return pa - pb;
+    return DEFAULT_PLATFORM_PRIORITY[a] - DEFAULT_PLATFORM_PRIORITY[b];
+  });
+}
+
+/**
  * 平台是否支持指定动作能力（唯一判定入口，避免业务代码硬编码 `platform === 'boss'`）。
  * 口径与 Python 侧 `camoufox/platforms/capabilities.py::platform_supports` 完全一致。
  */

@@ -70,7 +70,7 @@ import { isRemoteLocation, remoteSearchKeyword } from '@/lib/bossclaw/remoteJobs
 // 工作台搜索 / 组合筛选 / 排序（纯函数层，回归见 workbench-filter-regression.mjs）
 import { filterJobs, sortJobs, cityOptions, WB_SORT_OPTIONS, type WbSortKey } from '@/lib/bossclaw/workbenchFilter';
 import { buildPlatformSearchQueue, bossCriteriaFromQueueItem, describePlatformCriteria, type PlatformSearchQueueItem } from '@/lib/bossclaw/platformUrls';
-import { collectFaultScope, platformEnabled, platformLabel, platformSupports, sortedEnabledPlatforms, PLATFORM_IDS, type JobPlatform } from '@/lib/bossclaw/platforms';
+import { collectFaultScope, platformEnabled, platformLabel, platformSupports, sanitizeSelectedPlatforms, sortedEnabledPlatforms, PLATFORM_IDS, type JobPlatform } from '@/lib/bossclaw/platforms';
 import {
   effectiveDailyCapFor, dailySentCountFor, isLockedOut,
   cooldownRemaining, classifyRiskCode, humanDelayMs, SAFETY_LIMITS, resolveCooldownMs, nextCooldownUntil,
@@ -428,37 +428,30 @@ export default function Workbench() {
   const cfxActiveRef = useRef(false);
 
   // ===== 多平台适配：当前搜索/采集平台（多选；至少保留一个；仅显示已启用平台，按平台优先级排序）=====
+  // 持久化在 useAppStore（重启保持勾选）。旧实现是组件 useState：应用一重启就回落成
+  // 仅首个启用平台，勾选的猎聘/智联静默丢失、当批采集只跑 BOSS。读取统一走净化：
+  // 剔除其后被禁用/非法的平台，空值回填首个启用平台（取代旧的「设置变更剔除」副作用）。
   const enabledPlatforms = useMemo<JobPlatform[]>(() => sortedEnabledPlatforms(config), [config]);
-  const [searchPlatforms, setSearchPlatforms] = useState<JobPlatform[]>(() => {
-    const enabled = sortedEnabledPlatforms(config);
-    return enabled.length ? [enabled[0]] : ['boss'];
-  });
+  const storedWorkbenchPlatforms = useAppStore((s) => s.workbenchPlatforms);
+  const setWorkbenchPlatforms = useAppStore((s) => s.setWorkbenchPlatforms);
+  const searchPlatforms = useMemo(
+    () => sanitizeSelectedPlatforms(storedWorkbenchPlatforms, config),
+    [storedWorkbenchPlatforms, config],
+  );
   // 用户全部取消/所选平台全部被禁用时，自动回填第一个已启用平台，保证至少有一个
   const handleSearchPlatformsChange = useCallback((vals: JobPlatform[]) => {
     if (!vals.length) {
       const first = sortedEnabledPlatforms(config)[0];
       if (first) {
         message.info(`至少选择一个平台，已自动回填到「${platformLabel(first)}」`);
-        setSearchPlatforms([first]);
+        setWorkbenchPlatforms([first]);
       } else {
-        setSearchPlatforms([]);
+        setWorkbenchPlatforms([]);
       }
       return;
     }
-    setSearchPlatforms(vals);
-  }, [config]);
-  useEffect(() => {
-    // 设置页关闭了某些平台 → 从已选项里剔除失效项
-    const filtered = searchPlatforms.filter((p) => platformEnabled(config, p));
-    if (filtered.length !== searchPlatforms.length) {
-      if (filtered.length === 0) {
-        const first = sortedEnabledPlatforms(config)[0];
-        setSearchPlatforms(first ? [first] : []);
-      } else {
-        setSearchPlatforms(filtered);
-      }
-    }
-  }, [config, searchPlatforms]);
+    setWorkbenchPlatforms(vals);
+  }, [config, setWorkbenchPlatforms]);
 
   // ===== 防封号：限速器 + 投递节奏 =====
   // 限速器（pacer）与「连续投递计数」**不在本组件持有一份**：二者都是账号级保护，必须与
