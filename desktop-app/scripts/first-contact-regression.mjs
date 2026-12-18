@@ -411,7 +411,7 @@ if (process.argv.includes('--python')) {
         }
       }
     }
-    for (const name of ['test_first_contact.py', 'test_chat_context.py', 'test_identity_relax.py', 'test_browser_identity.py', 'test_native_zoom.py']) {
+    for (const name of ['test_first_contact.py', 'test_chat_context.py', 'test_identity_relax.py', 'test_browser_identity.py', 'test_native_zoom.py', 'test_liepin_salary.py']) {
       await test(`Python 离线 ${name}`, () => {
         const result = spawnSync(python, ['-I', '-m', 'unittest', 'discover', '-s', join(root, 'camoufox/tests'), '-p', name, '-v'], {
           cwd: root, env, encoding: 'utf8', windowsHide: true, timeout: 120_000,

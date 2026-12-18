@@ -14,6 +14,7 @@
 本模块只保留**平台差异**（常量表 / JS 选择器 / 接口解析 / 按钮定位与确认），
 搜索·投递·登录三段骨架统一由 `base.CollectorBase` 提供（对齐 BossHunter 分层）。
 """
+import math
 import re
 import time
 from pathlib import Path
@@ -51,9 +52,17 @@ def _resolve_city(city: str) -> str:
     return CITY_CODES['全国']
 
 
-def _fmt_num(n: float) -> str:
-    """数字 → URL 文本（整数去掉小数尾巴，否则保留 1 位）。"""
-    return str(int(n)) if abs(n - int(n)) < 1e-9 else f'{n:.1f}'
+def _custom_range(lo: float, hi: float) -> str:
+    """年薪自定义区间（万元，整数）。
+
+    猎聘只接受**整数万**：带小数的码（18-30K 换算出的 ``21.6$36``）会让搜索接口直接返回
+    ``{"flag":0,"code":"-1","msg":"系统错误，请稍后再试！"}``，页面弹窗再被风控词表命中，
+    整批采集被当成「风控码 35」锁 30 分钟（2026-12-18 真机对照：去掉薪资或改成 ``22$36``
+    均正常返回岗位）。取整一律向外（下限向下、上限向上）：平台侧只做粗筛，宁可多召回，
+    精确区间由本地薪资硬筛收口。与 ``src/lib/bossclaw/platformUrls.ts::liepinCustomRange``
+    **双源同步**（改一处必须改另一处）。
+    """
+    return f'{math.floor(lo + 1e-9)}${math.ceil(hi - 1e-9)}'
 
 
 def _resolve_salary(salary: str) -> str:
@@ -63,8 +72,8 @@ def _resolve_salary(salary: str) -> str:
     规则与 `src/lib/bossclaw/platformUrls.ts::resolveLiepinSalaryCode` **双源同步**（改动必须两边一致）：
       1) 纯数字（1-2 位）→ 平台档位码透传（10万以下=1 … 100万以上=7）
       2) 年薪档名（如 16-20万）→ 对应档位码
-      3) 年薪自定义区间（万元单位，如 9-11万）→ `9$11`（平台「自定义」写法）
-      4) 月薪区间（K 为单位，如 15-25K）→ 换算年薪（×12 月 ÷ 10）后走自定义区间 → `18$30`
+      3) 年薪自定义区间（万元单位，如 9-11万）→ `9$11`（平台「自定义」写法，整数万）
+      4) 月薪区间（K 为单位，如 15-25K）→ 换算年薪（×12 月 ÷ 10）后向外取整 → `18$30`
       5) 其余（单值 20K、不限、无单位区间）→ 不附加（单值无法构成区间，宁可多召回不误杀）
     """
     s = str(salary or '').strip()
@@ -81,9 +90,9 @@ def _resolve_salary(salary: str) -> str:
     if hi < lo:
         lo, hi = hi, lo
     if unit in ('万', 'w'):
-        return f'{_fmt_num(lo)}${_fmt_num(hi)}'
+        return _custom_range(lo, hi)
     if unit == 'k':
-        return f'{_fmt_num(lo * 1.2)}${_fmt_num(hi * 1.2)}'
+        return _custom_range(lo * 1.2, hi * 1.2)
     return ''
 
 
