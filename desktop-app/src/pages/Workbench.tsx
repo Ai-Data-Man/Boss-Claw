@@ -2066,28 +2066,32 @@ export default function Workbench() {
   type CollectOutcome = 'done' | 'skip' | 'abort';
 
   const runCamoufoxCollect = async (platform: JobPlatform = 'boss', runIds?: string[]): Promise<CollectOutcome> => {
-    if (cfxActiveRef.current) return 'skip';
+    // 入口检查拒绝时必须收口定向重采的卡片：任务页点「重新采集」会先把卡片置为「已加入采集队列」，
+    // 这里只弹 toast 就返回，卡片会永远停在排队态、按钮被禁用（「该任务正在执行中」），日志也不留痕迹
+    // （2026-12-18 现场：风控冷却期内点「重新采集」后卡片一直显示排队，看起来像毫无反应）。
+    const refuse = (tip: string): CollectOutcome => {
+      addLog('warn', `${tip}（${platformLabel(platform)}）`);
+      message.warning(tip);
+      if (runIds?.length) settleCollectRuns(runIds, `未执行：${tip}`);
+      return 'skip';
+    };
+    if (cfxActiveRef.current) return refuse('已有采集正在执行，请稍后再试');
     ingestedSeenRef.current = new Set(); // 新一采集批重置去重，允许重新扫描
     const cfg0 = useSettingsStore.getState().config;
     const cfx0 = cfg0.camoufox || { enabled: false, os: 'windows', pages: 1, prefer: false };
-    if (!cfx0.enabled) { message.warning('请在「设置 → Camoufox 隐身引擎」启用后再使用'); return 'skip'; }
+    if (!cfx0.enabled) return refuse('请在「设置 → Camoufox 隐身引擎」启用后再使用');
     if (isLockedOut(cfg0)) {
-      const lockTip = `账号处于冷却期（剩余约 ${Math.ceil(cooldownRemaining(cfg0) / 60000)} 分钟），暂不能隐身采集`;
-      // 只弹 toast 时，冷却期内点「重新采集」看起来毫无反应（任务页只留下「已请求重新采集」）——拒绝原因同时落日志
-      addLog('warn', `${lockTip}（${platformLabel(platform)}）`);
-      message.warning(lockTip);
-      return 'skip';
+      return refuse(`账号处于冷却期（剩余约 ${Math.ceil(cooldownRemaining(cfg0) / 60000)} 分钟），暂不能隐身采集`);
     }
-    if (!profile) { message.warning('请先在简历中心生成职业画像'); return 'skip'; }
+    if (!profile) return refuse('请先在简历中心生成职业画像');
     // 无关键字采集不依赖「投递方向」（方向仅提供关键词），故该模式下不强制先确认方向
-    if (!cfg0.collectWithoutKeyword && !directionPlan?.confirmed) { message.warning('请先到「投递方向」确认方向'); return 'skip'; }
+    if (!cfg0.collectWithoutKeyword && !directionPlan?.confirmed) return refuse('请先到「投递方向」确认方向');
     if (cfg0.collectWithoutKeyword) addLog('warn', NO_KEYWORD_SETUP_REMINDER);
     const st = await camoufoxStatus(platform);
-    if (!st.ready) { message.warning('Camoufox 引擎未就绪：' + (st.message || '请到设置页检测并安装 camoufox')); return 'skip'; }
+    if (!st.ready) return refuse('Camoufox 引擎未就绪：' + (st.message || '请到设置页检测并安装 camoufox'));
     if (!st.engine?.loggedIn) {
-      message.warning(`平台「${platformLabel(platform)}」未登录 Camoufox，请先到「设置 → 招聘平台」扫码登录后再采集`);
       // 登录墙属「当前平台」本地故障：其它平台登录态各自独立，不受影响（BossHunter orchestrator 口径）
-      return 'skip';
+      return refuse(`平台「${platformLabel(platform)}」未登录 Camoufox，请先到「设置 → 招聘平台」扫码登录后再采集`);
     }
     if (platform === 'boss') await loadBossCityCodes();
     const queue = platform === 'boss'
@@ -2342,9 +2346,14 @@ export default function Workbench() {
     void (async () => {
       for (const pf of targets) {
         // 中途有手动采集介入则不再启动剩余平台（各引擎入口自带 busy 防御）
-        if (visualActiveRef.current || cfxActiveRef.current) break;
+        // 被挡下的平台若带着定向重采的卡片，同样要收口，不能留在「已加入采集队列」
+        const pendingIds = runIdsAll?.filter((id) => String(id).split('_')[1] === pf);
+        if (visualActiveRef.current || cfxActiveRef.current) {
+          if (pendingIds?.length) settleCollectRuns(pendingIds, '未执行：采集执行中，请稍后重试');
+          break;
+        }
         // 只把属于该平台的 runId 传下去（空数组会被视为「整批」，故此处必须过滤）
-        const ids = runIdsAll?.filter((id) => String(id).split('_')[1] === pf);
+        const ids = pendingIds;
         let outcome: CollectOutcome = 'done';
         try {
           outcome = await runCollectFor(pf, ids);

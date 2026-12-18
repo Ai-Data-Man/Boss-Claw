@@ -133,6 +133,60 @@ try {
     ok(`A2 实际 Camoufox 请求城市 ${location}`, calls[0]?.[1] === (location === '武汉' ? '101200100' : '100010000'));
   }
 
+  // ===== R 组：定向重采被入口检查拒绝时必须收口卡片（2026-12-18 现场缺陷回归）=====
+  // 现场：风控冷却期内点任务卡「重新采集」→ 卡片被置「已加入采集队列」→ 工作台在冷却检查处
+  // 只弹 toast 就返回 → 卡片永远停在排队态、按钮被禁用（「该任务正在执行中」），日志不留痕迹。
+  const refuseRun = async (over, platform, runIds) => {
+    const settled = [], warned = [], logged = [], searched = [];
+    const config = { camoufox: { enabled: true, pages: 1, os: 'windows' }, platforms: {} };
+    const context = vm.createContext({
+      config, profile: {}, directionPlan: { confirmed: true }, cfxActiveRef: { current: false },
+      ingestedSeenRef: { current: new Set() }, useSettingsStore: { getState: () => ({ config }) },
+      isLockedOut: () => false, cooldownRemaining: () => 9 * 60000, message: { warning: (t) => warned.push(t) },
+      camoufoxStatus: async () => ({ ready: true, engine: { loggedIn: true } }), loadBossCityCodes: async () => {},
+      filterQueueByRunIds: (_platform, queue) => queue,
+      buildSearchQueue: () => [{ keyword: 'Java', location: '武汉', employmentType: '全职' }],
+      setCfxCollecting() {}, addLog: (level, msg) => logged.push(`${level}:${msg}`), resolveCityCode: () => '101200100',
+      bossCriteriaFromQueueItem: () => ({}), describePlatformCriteria: () => '', platformLabel: (value) => value,
+      collectRunId: () => 'offline', markCollectRun() {},
+      camoufoxSearch: async (...args) => { searched.push(args); return { ok: true, jobs: [] }; },
+      collectFaultScope: () => 'platform', isCamoufoxStopCode: () => false, isCamoufoxEnvCode: () => false,
+      keywordLabel: (value) => value, sleep: async () => {},
+      settleCollectRuns: (ids, label) => settled.push({ ids, label }), recomputeStats() {},
+      useAppStore: { getState: () => ({ autoAssist: false }) },
+      isRemoteLocation: m.isRemoteLocation, remoteSearchKeyword: m.remoteSearchKeyword,
+      ...over,
+    });
+    vm.runInContext(collectCode.code, context);
+    return { outcome: await context.run(platform, runIds), settled, warned, logged, searched };
+  };
+  const CARD = ['cr_liepin_后端开发工程师_武汉_不限'];
+  {
+    const r = await refuseRun({ isLockedOut: () => true }, 'liepin', CARD);
+    ok('R1 冷却期拒绝定向重采：返回 skip 且不发搜索', r.outcome === 'skip' && r.searched.length === 0);
+    ok('R1 冷却期拒绝定向重采：卡片收口并写明原因',
+      r.settled.length === 1 && r.settled[0].ids === CARD && /^未执行：账号处于冷却期（剩余约 9 分钟）/.test(r.settled[0].label),
+      JSON.stringify(r.settled));
+    ok('R1 冷却期拒绝定向重采：日志留痕且带平台名',
+      r.logged.some((line) => line.startsWith('warn:') && /冷却期（剩余约 9 分钟）/.test(line) && /（liepin）$/.test(line)),
+      JSON.stringify(r.logged));
+    ok('R1 冷却期拒绝定向重采：仍然弹出提示', r.warned.length === 1 && /冷却期/.test(r.warned[0]));
+  }
+  {
+    const r = await refuseRun({ camoufoxStatus: async () => ({ ready: false, message: '内核缺失' }) }, 'liepin', CARD);
+    ok('R2 引擎未就绪拒绝定向重采：卡片收口', r.outcome === 'skip' && r.settled.length === 1
+      && /^未执行：Camoufox 引擎未就绪：内核缺失/.test(r.settled[0].label) && r.searched.length === 0, JSON.stringify(r.settled));
+  }
+  {
+    const r = await refuseRun({ camoufoxStatus: async () => ({ ready: true, engine: { loggedIn: false } }) }, 'zhaopin', CARD);
+    ok('R3 未登录拒绝定向重采：卡片收口并写明平台', r.outcome === 'skip' && r.settled.length === 1
+      && /未登录 Camoufox/.test(r.settled[0].label) && r.logged.some((line) => /（zhaopin）$/.test(line)), JSON.stringify(r.settled));
+  }
+  {
+    const r = await refuseRun({ isLockedOut: () => true }, 'liepin', undefined);
+    ok('R4 非定向采集（无卡片）被拒：只提示与留痕，不碰任务卡', r.outcome === 'skip' && r.settled.length === 0 && r.warned.length === 1);
+  }
+
   // ===== A3/A4 语义闸 =====
   const yes = [
     ['Java（远程办公）', ''],
