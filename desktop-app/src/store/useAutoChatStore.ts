@@ -704,10 +704,16 @@ async function chatJob(item: PendingItem, run: EngineRun): Promise<ChatJobOutcom
     }
     // 已与 HR 建立会话且无需回复（code 701）→ 不重复发打招呼语，标记跳过并收口
     if (result.alreadyChatted || result.code === 701) {
-      updatePending(item.id, { status: contacted ? item.status : 'skipped', error: '已建立会话，跳过重复打招呼', retryable: false });
+      // 非 BOSS 引擎会说明具体原因（本人发过 / 文案相同…）：照实用，别一律写成「最后一条是我方消息」
+      const engineReason = platform !== 'boss' ? String(result.message || '').trim() : '';
+      updatePending(item.id, {
+        status: contacted ? item.status : 'skipped',
+        error: engineReason || '已建立会话，跳过重复打招呼',
+        retryable: false,
+      });
       addChatLog({
         level: 'warn', stage: 'skip', jobId, jobTitle: title, company,
-        msg: '已与该 HR 建立会话且最后一条是我方消息，跳过重复打招呼（避免打扰）',
+        msg: engineReason || '已与该 HR 建立会话且最后一条是我方消息，跳过重复打招呼（避免打扰）',
       });
       addLog('warn', `跳过重复打招呼：${title}`);
       return 'continue';
@@ -725,7 +731,11 @@ async function chatJob(item: PendingItem, run: EngineRun): Promise<ChatJobOutcom
     // 时**未发送任何消息**——这里既不进 AI 生成/重试，也不补发招呼语（会话里已有 HR 真实消息，
     // 强塞初次招呼语违背「后续 HR 再回我手动回」）：岗位收口 skipped 并提醒，批量继续下一岗位。
     // 判定读当前配置而非入口快照：开关刚关掉的那一轮也要按关闭处理。
-    if (platform === 'boss' && result.needsReply && useSettingsStore.getState().config.hrAutoReply === false) {
+    // 非 BOSS 平台没有 AI 跟聊通道：引擎明确带回 hasHrMessage（招聘方已先发消息）时一律转人工，
+    // 不受 hrAutoReply 影响——否则会落进下方通用失败或被笼统记成「重复打招呼」（2026-12-18 猎聘现场）。
+    const handOverToHuman = result.needsReply
+      && (platform === 'boss' ? useSettingsStore.getState().config.hrAutoReply === false : result.hasHrMessage === true);
+    if (handOverToHuman) {
       const hrMessage = String(result.hrLastMessage || '').trim();
       updatePending(item.id, {
         status: contacted ? item.status : 'skipped',

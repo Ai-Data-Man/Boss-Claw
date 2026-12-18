@@ -499,6 +499,60 @@ for (const reply of [false, true]) {
   resetStores();
 }
 
+// ===== L 猎聘：招聘方已先发消息 → 转人工，而不是笼统记成「重复打招呼」=====
+// 2026-12-18 现场：猎头 12 月 9 日发来「你好，看了你的简历，方便聊聊吗？」在等回复；猎聘引擎把它和
+// 「本人以前发过」混成 701，岗位被记成「跳过重复打招呼」，提示语还写着「最后一条是我方消息」。
+{
+  resetStores({ hrAutoReply: false, platforms: { ...(DEFAULT_CONFIG.platforms || {}), liepin: { ...(DEFAULT_CONFIG.platforms?.liepin || {}), enabled: true } } });
+  chatResults = [
+    { ok: false, code: 700, needsReply: true, hasHrMessage: true, sent: false, hrLastMessage: '你好，看了你的简历，方便聊聊吗？', message: '目标会话已有招聘方回复，请在聊天中继续沟通，跳过首次招呼语' },
+    { ok: true, sent: true, code: 0, method: 'liepin-chat-message' },
+  ];
+  useDataStore.getState().setPending([{ ...mkJob(61, 'liepin'), status: 'approved' }, { ...mkJob(62, 'liepin'), status: 'approved' }]);
+  useAutoChatStore.getState().start({ consumeQueue: true, maxCount: 5 });
+  const done = await settle(() => !chatRunning());
+  const p61 = pendingOf('p61');
+  ok('L1 猎聘批量完成（转人工后继续下一岗位）', done);
+  eq('L1 招聘方已发消息的岗位收口为 skipped（转人工）', p61?.status, 'skipped');
+  ok('L1 error 注明不自动跟聊', /不自动跟聊/.test(String(p61?.error || '')), String(p61?.error));
+  ok('L1 不再误报「最后一条是我方消息」', !/最后一条是我方消息/.test(chatLogText()), chatLogText().slice(-300));
+  ok('L1 转人工留痕', /本岗转人工/.test(chatLogText()));
+  ok('L1 零 AI 生成', llmCalls.length === 0, `llm=${llmCalls.length}`);
+  ok('L1 零跟聊回复发送', !chatCalls.some((c) => c.mode === 'reply'));
+  ok('L1 招聘方消息提醒已发', sentNotifications.length > 0, `notify=${sentNotifications.length}`);
+  eq('L1 下一岗位照常初次沟通', pendingOf('p62')?.status, 'sent');
+}
+// L2 hrAutoReply 开着也一样：非 BOSS 没有 AI 跟聊通道，不能落进自动生成
+{
+  resetStores({ hrAutoReply: true, platforms: { ...(DEFAULT_CONFIG.platforms || {}), liepin: { ...(DEFAULT_CONFIG.platforms?.liepin || {}), enabled: true } } });
+  chatResults = [{ ok: false, code: 700, needsReply: true, hasHrMessage: true, sent: false, hrLastMessage: '方便聊聊吗？', message: '目标会话已有招聘方回复' }];
+  useDataStore.getState().setPending([mkJob(63, 'liepin')]);
+  useAutoChatStore.getState().start({ consumeQueue: true, maxCount: 5 });
+  const done = await settle(() => !chatRunning());
+  ok('L2 hrAutoReply=true 时猎聘仍转人工且零 AI 生成', done && pendingOf('p63')?.status === 'skipped' && llmCalls.length === 0, `status=${pendingOf('p63')?.status} llm=${llmCalls.length}`);
+}
+// L3 猎聘「本人以前发过」（701）：照常跳过，提示语用引擎给的原因
+{
+  resetStores({ hrAutoReply: false, platforms: { ...(DEFAULT_CONFIG.platforms || {}), liepin: { ...(DEFAULT_CONFIG.platforms?.liepin || {}), enabled: true } } });
+  chatResults = [{ ok: false, code: 701, alreadyChatted: true, sent: false, message: '目标会话已有平台默认句以外的本人消息，跳过重复发送' }];
+  useDataStore.getState().setPending([mkJob(64, 'liepin')]);
+  useAutoChatStore.getState().start({ consumeQueue: true, maxCount: 5 });
+  const done = await settle(() => !chatRunning());
+  const p64 = pendingOf('p64');
+  ok('L3 已有本人消息的猎聘岗位照常跳过', done && p64?.status === 'skipped', `status=${p64?.status}`);
+  ok('L3 提示语用引擎给的原因', /平台默认句以外/.test(chatLogText()) && /平台默认句以外/.test(String(p64?.error || '')), String(p64?.error));
+}
+// L4 对照：BOSS 的 701 提示语与 error 保持原口径
+{
+  resetStores({ hrAutoReply: false });
+  chatResults = [{ ok: false, code: 701, alreadyChatted: true, sent: false, message: '' }];
+  useDataStore.getState().setPending([mkJob(65)]);
+  useAutoChatStore.getState().start({ consumeQueue: true, maxCount: 5 });
+  const done = await settle(() => !chatRunning());
+  const p65 = pendingOf('p65');
+  ok('L4 BOSS 701 文案与 error 保持原口径', done && p65?.status === 'skipped' && p65?.error === '已建立会话，跳过重复打招呼' && /最后一条是我方消息/.test(chatLogText()), String(p65?.error));
+}
+
 // ===== P1 Python 查看会话单测（本机有引擎 venv 时执行；无则记跳过不失败）=====
 {
   const engineState = join(homedir(), '.bossclaw', 'engine-state.json');

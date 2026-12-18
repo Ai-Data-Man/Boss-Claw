@@ -396,18 +396,87 @@ JS_DOM_CARDS = r"""() => {
     return out;
 }"""
 
-# 「聊一聊」按钮定位（标记 data-liepin-chat-btn）
+# 「职伴·AI求职」引导浮层：挂在 body 下的绝对定位卡片（role=dialog，data-nick=dora-entry-guide），
+# 位置正好压住岗位详情页的「聊一聊」按钮，点击会被它拦截（2026-12-18 现场日志：intercepts pointer events）。
+# 只点它自己的关闭按钮（aria-label="关闭"），不碰「抢先体验」；锚点不依赖哈希类名。
+JS_DISMISS_GUIDE = r"""() => {
+  const visible = (el) => { try { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; } catch (e) { return false; } };
+  const dialogs = [...document.querySelectorAll('[data-nick="dora-entry-guide"][role="dialog"]')].filter(visible);
+  if (!dialogs.length) return false;
+  let closed = false;
+  for (const dlg of dialogs) {
+    const btn = dlg.querySelector('button[aria-label="关闭"]');
+    if (btn) { btn.click(); closed = true; }
+  }
+  return closed;
+}"""
+
+# 「聊一聊」按钮定位（标记 data-liepin-chat-btn）。
+# 只标记真正的动作元素（button / a / role=button），不标记包着它的容器：容器与按钮文字相同、长度也相同，
+# 按长度排序时文档序在前的容器会胜出，而容器的中心点可能是空白（2026-12-18 真机：div.apply-box 宽 384、
+# 里面的 a.btn-main 靠右宽 160，点容器中心「成功」却什么都没发生，聊天窗口不开，报「目标会话未就绪」）。
 JS_FIND_CHAT_BTN = r"""(pat) => {
+    for (const stale of Array.from(document.querySelectorAll('[data-liepin-chat-btn]'))) stale.removeAttribute('data-liepin-chat-btn');
     const all = Array.from(document.querySelectorAll('button, a, [role="button"], span, div'));
     const text = (el) => (el.textContent || '').trim().replace(/\s+/g, ' ');
     const visible = (el) => { try { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; } catch(e) { return false; } };
     const re = new RegExp(pat);
     const hits = all.filter(el => visible(el) && text(el).length <= 10 && re.test(text(el)));
     if (!hits.length) return '';
-    hits.sort((a, b) => text(a).length - text(b).length);
-    hits[0].setAttribute('data-liepin-chat-btn', '1');
-    return text(hits[0]);
+    const actionable = hits.filter(el => el.matches('button, a, [role="button"]'));
+    const leaves = hits.filter(el => el.children.length === 0);
+    const pool = actionable.length ? actionable : (leaves.length ? leaves : hits);
+    pool.sort((a, b) => text(a).length - text(b).length);
+    pool[0].setAttribute('data-liepin-chat-btn', '1');
+    return text(pool[0]);
 }"""
+
+# 全新沟通的按钮文案（已有会话时猎聘显示「继续沟通」一类）
+FRESH_CHAT_LABEL_RE = re.compile(r'^聊\s*一\s*聊$')
+
+
+def is_platform_auto_greeting(target: dict, fresh: bool) -> bool:
+    """刚点「聊一聊」打开的全新会话里，唯一一条本人消息是否就是猎聘自动发出的 App 预设招呼语。
+
+    预设文案由用户在猎聘 App 里自定（2026-12-18 真机为「您好，看了贵司的X职位，与我的经历非常匹配，希望详谈，感谢！」），
+    与 liepin-im.cjs 按固定模板识别的「平台默认句」不是同一句，按内容认不出来，所以按会话形态认：
+    全新会话 + 恰好一条本人消息 + 没有对方消息。经「继续沟通」进入的已有会话不走这条豁免。
+    """
+    return bool(fresh and target.get('outgoing') == 1 and not target.get('incoming'))
+
+
+def liepin_skip_reason(target: dict, fresh: bool) -> str:
+    """打开会话后是否应跳过首发（返回原因；空串 = 可以发）。"""
+    auto = is_platform_auto_greeting(target, fresh)
+    if target.get('matching'):
+        return '目标会话已发送与当前工作台文案相同的消息，跳过重复发送'
+    if target.get('incoming'):
+        return '目标会话已有招聘方回复，请在聊天中继续沟通，跳过首次招呼语'
+    if target.get('nonDefaultOutgoing') and not auto:
+        return '目标会话已有平台默认句以外的本人消息，跳过重复发送'
+    return ''
+
+
+def liepin_skip_result(target: dict, fresh: bool) -> dict | None:
+    """打开会话后不应首发时返回给渲染层的结果（可以发则返回 None）。
+
+    招聘方已经发来消息的，回 code 700 + needsReply + hasHrMessage（与 BOSS 的「HR 待回复转人工」同一口径），
+    而不是和「本人以前发过」共用 701：2026-12-18 现场，猎头 12 月 9 日发来的消息在等回复，
+    岗位却被笼统记成「跳过重复打招呼」，提示语还写着「最后一条是我方消息」。
+    """
+    reason = liepin_skip_reason(target, fresh)
+    if not reason:
+        return None
+    if target.get('incoming'):
+        return {'ok': False, 'code': 700, 'sent': False, 'needsReply': True, 'hasHrMessage': True,
+                'hrLastMessage': str(target.get('lastIncoming') or '')[:200], 'message': reason}
+    return {'ok': False, 'code': 701, 'sent': False, 'alreadyChatted': True, 'message': reason}
+
+
+def liepin_real_traffic_appeared(target: dict, fresh: bool) -> bool:
+    """填写 / 发送期间会话里是否出现了不该有的消息（平台自动招呼语不计）。"""
+    return bool(target.get('matching') or target.get('incoming')
+                or (target.get('nonDefaultOutgoing') and not is_platform_auto_greeting(target, fresh)))
 
 # 与 Electron 共用 DOM 范围、编辑器、发送按钮和消息确认，避免两通道各猜一套选择器。
 #
@@ -520,6 +589,9 @@ class LiepinCollector(CollectorBase):
         last = (self._capture or {}).get('last')
         return isinstance(last, dict) and not self.parse_api_payload(last)
 
+    # 最近一次定位到的动作按钮文案（「聊一聊」= 全新沟通；「继续沟通」= 已有会话）
+    _action_label = ''
+
     # ---------- 投递差异 ----------
     def find_action_button(self, page):
         """定位「聊一聊」或「继续聊」，打开后再核对消息，按钮态不计为发送成功。"""
@@ -533,6 +605,7 @@ class LiepinCollector(CollectorBase):
             loc = page.locator('[data-liepin-chat-btn]').first
             if loc.count() <= 0:
                 return 'not_found', None
+            self._action_label = str(hit)
             return 'ready', loc
         except Exception:
             return 'not_found', None
@@ -543,6 +616,12 @@ class LiepinCollector(CollectorBase):
 
     def before_action(self, page):
         return page.evaluate(_delivery_snapshot_script(), {'phase': 'before'})
+
+    def dismiss_overlays(self, page) -> bool:
+        try:
+            return bool(page.evaluate(JS_DISMISS_GUIDE))
+        except Exception:
+            return False
 
     def finish_action(self, page, greeting: str, before=None) -> dict:
         text = ' '.join(str(greeting or '').split())
@@ -565,6 +644,7 @@ class LiepinCollector(CollectorBase):
         try:
             if len(text) < 8:
                 return unconfirmed('猎聘招呼语为空或过短，已停止发送')
+            fresh = bool(FRESH_CHAT_LABEL_RE.match(self._action_label or ''))
             deadline = time.time() + 15
             target = None
             while time.time() < deadline:
@@ -576,15 +656,9 @@ class LiepinCollector(CollectorBase):
                 human_sleep(0.25, 0.2, 0.1)
             if not target or not target.get('ready'):
                 return unconfirmed('猎聘目标会话未就绪，请人工核对')
-            skip_reason = None
-            if target.get('matching'):
-                skip_reason = '目标会话已发送与当前工作台文案相同的消息，跳过重复发送'
-            elif target.get('incoming'):
-                skip_reason = '目标会话已有招聘方回复，请在聊天中继续沟通，跳过首次招呼语'
-            elif target.get('nonDefaultOutgoing'):
-                skip_reason = '目标会话已有平台默认句以外的本人消息，跳过重复发送'
-            if skip_reason:
-                return {'ok': False, 'code': 701, 'sent': False, 'alreadyChatted': True, 'message': skip_reason}
+            skip = liepin_skip_result(target, fresh)
+            if skip:
+                return skip
             if target.get('editorText'):
                 return unconfirmed('猎聘输入框已有未发送草稿，请人工核对，程序不会覆盖')
             heading = target.get('heading')
@@ -606,7 +680,7 @@ class LiepinCollector(CollectorBase):
                            f'禁用 {readiness.get("disabledOfficialSendButtons", 0)}，'
                            f'可用 {readiness.get("sendCandidates", 0)}')
                 return unconfirmed(f'猎聘文案已填入，但未找到唯一可用的发送按钮（{details}），已保留草稿，请人工核对')
-            if state.get('matching') or state.get('incoming') or state.get('nonDefaultOutgoing'):
+            if liepin_real_traffic_appeared(state, fresh):
                 return unconfirmed('填写期间会话出现当前文案或实际沟通消息，已保留草稿，请人工核对')
             matches_before = state.get('matching', 0)
             marked_locator('data-bossclaw-liepin-send').click(timeout=5000)

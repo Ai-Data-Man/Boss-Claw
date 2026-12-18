@@ -184,6 +184,30 @@ class CollectorBase:
         """需要发送消息的平台记录点击前的会话；默认不改变简历投递流程。"""
         return None
 
+    def dismiss_overlays(self, page) -> bool:
+        """收起盖住动作按钮的页面引导 / 推广浮层。返回 True 表示确实收起了东西。
+
+        只用平台自己的关闭控件，不做删除节点、强制穿透之类的硬来：浮层结构变了就让它原样失败、人工处理。
+        默认没有浮层需要处理。
+        """
+        return False
+
+    def _click_action_button(self, page, btn, timeout_ms: int = 8000):
+        """点动作按钮。先收起浮层；点击仍被拦截时再收一次、重点一次。返回 (是否点中, 错误文本)。"""
+        self.dismiss_overlays(page)
+        try:
+            btn.click(timeout=timeout_ms)
+            return True, ''
+        except Exception as first:
+            if not self.dismiss_overlays(page):
+                return False, first
+            human_sleep(0.6, 0.3, 0.3)
+            try:
+                btn.click(timeout=timeout_ms)
+                return True, ''
+            except Exception as second:
+                return False, second
+
     def finish_action(self, page, greeting: str, before=None) -> dict | None:
         """平台额外发送与确认；返回 None 时继续通用的投递按钮确认。"""
         return None
@@ -508,12 +532,11 @@ class CollectorBase:
                 }
 
             before_action = self.before_action(page)
-            try:
-                btn.click(timeout=8000)
-            except Exception as e:
+            clicked, click_error = self._click_action_button(page, btn)
+            if not clicked:
                 save_cookies(page.context, self.platform)
                 return {'ok': False, 'code': 500, 'sent': False,
-                        'message': f'点击「{self.action_label()}」失败：{e}'}
+                        'message': f'点击「{self.action_label()}」失败：{click_error}'}
 
             # 平台侧每日上限 / 操作受限提示 → 立即停止交人工。
             # 该提示是**瞬态 toast**（约 2s 后自行消失），点击后只检测一次极易漏检

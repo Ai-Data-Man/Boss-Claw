@@ -172,7 +172,7 @@ function readLiepinDeliveryState(widget, greeting) {
   };
 }
 
-/** Camoufox 复用同一 DOM 判据；只回传计数和标记，不向日志暴露消息正文。 */
+/** Camoufox 复用同一 DOM 判据；只回传计数和标记，不向日志暴露消息正文（招聘方最后一条消息的短文本除外，见函数体）。 */
 function snapshotLiepinDelivery(doc, { greeting = '', phase = 'target' } = {}) {
   const state = readLiepinImState(doc);
   const widgets = state.widgets.filter((widget) => widget.editor);
@@ -195,9 +195,12 @@ function snapshotLiepinDelivery(doc, { greeting = '', phase = 'target' } = {}) {
   target.editor.setAttribute(headingMark, target.heading);
   for (const widget of widgets) for (const button of widget.element.querySelectorAll('[data-bossclaw-liepin-send]')) button.removeAttribute('data-bossclaw-liepin-send');
   if (delivery.sendButton) delivery.sendButton.setAttribute('data-bossclaw-liepin-send', 'active');
+  // 招聘方最后一条消息的短文本：转人工提醒要用，与 BOSS 链路回传的 hrLastMessage 同口径；其余仍只回传计数。
+  const last = delivery.incoming[delivery.incoming.length - 1];
   return { ready: true, heading: target.heading, editorText: delivery.editorText, matching: delivery.matching.length,
     outgoing: delivery.outgoing.length, defaultOutgoing: delivery.defaultOutgoing.length,
     nonDefaultOutgoing: delivery.nonDefaultOutgoing.length, incoming: delivery.incoming.length,
+    lastIncoming: last ? normalizeLiepinText(last.innerText || last.textContent || '').slice(0, 200) : '',
     sendReady: !!delivery.sendButton, readiness: delivery.readiness };
 }
 
