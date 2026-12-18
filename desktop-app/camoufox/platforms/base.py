@@ -51,6 +51,10 @@ PAGE_DELAY_BASE_SECONDS = 3.0
 PAGE_DELAY_JITTER_RATIO = 0.4
 PAGE_DELAY_MIN_SECONDS = 1.5
 DETAIL_SETTLE_SECONDS = 3.5
+# 无限滚动加载下一段：每次滚动后轮询接口响应，最多滚 SCROLL_LOAD_ATTEMPTS 次
+SCROLL_LOAD_ATTEMPTS = 4
+SCROLL_POLL_PER_ATTEMPT = 5
+SCROLL_POLL_INTERVAL_SECONDS = 0.8
 
 
 def progress_store(config: Any = None, platform: str = '') -> ProgressStore:
@@ -96,9 +100,13 @@ class CollectorBase:
     supports_already_sent: bool = False
     # 是否支持「外部网申」短路（返回 code 600）
     supports_external_skip: bool = False
+    # 无限滚动平台声明「把列表滚到底」的 JS：声明后第 2 页起不再整页导航，改为在原页面滚动加载
+    load_more_js: str = ''
 
     def __init__(self, config: dict | None = None):
         self.config = config if isinstance(config, dict) else {}
+        # search_jobs 运行期间刷新；翻页钩子在运行之外调用时也不至于 AttributeError
+        self._capture = {'responses': 0, 'last': None}
 
     # ============================================================
     # 子类实现：URL / 解析 / 选择器
@@ -121,13 +129,19 @@ class CollectorBase:
         raise NotImplementedError
 
     # ---------- 可选钩子 ----------
-    def after_navigate(self, page, query: str, page_num: int) -> bool | None:
-        """导航完成后的平台专属动作（如智联的页内搜索框输入关键词、51Job 页内跳页）。
+    def after_navigate(self, page, query: str, page_num: int):
+        """导航完成后的平台专属动作（如智联第 1 页的页内搜索框输入关键词、51Job 页内跳页）。
 
-        返回值语义：返回**真值**表示「已切换到另一个视图」（如点页内跳页控件）——
-        骨架会随即丢弃本次导航后已捕获的接口响应，避免把上一页的列表混进本页
-        （宁少采不重复）。默认 / 未切换视图时返回 None。
+        返回值语义：
+          - **真值**（True）：「已切换到另一个视图」——骨架只采用钩子调用**之后**到达的接口响应，
+            避免把上一个视图的列表混进本页（宁少采不重复）；
+          - ``'end'``：平台已无更多结果，骨架提前结束并按「采到要求深度」收口；
+          - ``'none'``：等不到下一段响应，骨架按缺口处理（不推进断点）；
+          - None / ''：无特殊情况。
+        声明了 ``load_more_js`` 的平台，第 2 页起默认走 ``load_more``（滚动加载）。
         """
+        if page_num > 1 and self.load_more_js:
+            return self.load_more(page)
         return None
 
     def match_api_url(self, url: str) -> bool:
@@ -223,7 +237,9 @@ class CollectorBase:
         last_msg = ''
         fill_risk = ''
         collected_pages = 0
-        captured: list = []
+        reached_end = False
+        # 供翻页钩子读取的接口状态：搜索接口响应计数、最近一次响应原文（判断是否最后一段）
+        self._capture = {'responses': 0, 'last': None}
 
         with open_browser(os_name=os_name, platform=self.platform) as page:
             cookies = load_cookies(self.platform)
@@ -235,6 +251,13 @@ class CollectorBase:
 
             parse_error = {'hit': False}  # 本页接口解析是否异常（供断点推进判据）
             api_blocked = {'status': 0}   # 搜索接口被 403/429 拦截：限流 / WAF 信号，不能当成「没岗位」
+            # 每个搜索接口响应记一批 (序号, 条目)。本页只采用序号大于 keep_from 的响应：
+            # 页内切换视图（输入关键词回车、滚动加载）之前的响应属于上一个视图，必须丢弃。
+            batches: list = []
+            keep_from = 0
+
+            def page_items() -> list:
+                return [item for seq, items in batches if seq > keep_from for item in items]
 
             def on_response(response):
                 try:
@@ -251,9 +274,12 @@ class CollectorBase:
                     text = response.text()
                     if not text:
                         return
-                    items = self.parse_api_payload(json.loads(text))
-                    if isinstance(items, list) and items:
-                        captured.extend(items)
+                    root = json.loads(text)
+                    items = self.parse_api_payload(root)
+                    if isinstance(items, list):
+                        self._capture['responses'] += 1
+                        self._capture['last'] = root
+                        batches.append((self._capture['responses'], items))
                 except Exception as e:
                     # 接口拦截是「尽力而为」通道，解析失败交给 DOM 兜底；
                     # 但必须**标记**（原来完全静默 pass），否则接口结构变更时会「0 采集却标记采完」。
@@ -264,20 +290,30 @@ class CollectorBase:
 
             for page_num in range(1, pages + 1):
                 url = self.build_search_url(query, city, c['salary'], page_num, criteria)
-                log('📄', f'[{self.platform}] Page {page_num}: {url}')
-                if not goto_stable(page, url, wait=2.5):
+                if page_num == 1 or not self.load_more_js:
+                    log('📄', f'[{self.platform}] Page {page_num}: {url}')
+                if not self.navigate_page(page, url, page_num):
                     last_code, last_msg = 37, f'{self.platform} 页面加载失败'
                     break
                 risk = risk_text_hit(page)
                 if risk:
                     last_code, last_msg = 35, f'风控：{risk}'
                     break
-                if self.after_navigate(page, query, page_num):
-                    # 钩子已切换到另一个视图（如 51Job 页内跳页）：丢弃切换前捕获的响应，
-                    # 否则会把上一页的列表混进本页（宁少采不重复）
-                    captured.clear()
+                seq_before = self._capture['responses']
+                outcome = self.after_navigate(page, query, page_num)
+                if outcome == 'end':
+                    # 平台已无更多结果：按「采到要求深度」收口（而不是缺口，否则每次都会重采）
+                    log('ℹ️', f'[{self.platform}] Page {page_num}: 平台已无更多结果，提前结束「{query}」')
+                    reached_end = True
+                    break
+                if outcome == 'none':
+                    # 滚动后等不到下一段响应：不能让 DOM 兜底把上一段的卡片再算一遍，按缺口处理
+                    log('⚠️', f'[{self.platform}] Page {page_num}: 滚动加载未等到下一段结果，判定为缺口，不推进断点')
+                    break
+                if outcome is True:
+                    keep_from = seq_before
                 for _ in range(self.capture_wait_attempts):
-                    if captured:
+                    if page_items():
                         break
                     time.sleep(RENDER_WAIT_INTERVAL_SECONDS)
                 if api_blocked['status']:
@@ -286,8 +322,9 @@ class CollectorBase:
                     last_code, last_msg = 35, f'风控：{self.label}搜索接口 HTTP {api_blocked["status"]}（疑似限流或拦截）'
                     break
                 dom_jobs = self._collect_dom_cards(page)
-                if captured:
-                    all_jobs.extend(self.format_jobs(captured, query, page_num))
+                items = page_items()
+                if items:
+                    all_jobs.extend(self.format_jobs(items, query, page_num))
                 elif dom_jobs:
                     all_jobs.extend(dom_jobs)
                 elif self.empty_list_hit(page):
@@ -301,7 +338,7 @@ class CollectorBase:
                     else:
                         log('⚠️', f'[{self.platform}] Page {page_num}: 未采到岗位且未见空态标记，判定为缺口，不推进断点')
                     break
-                captured = []
+                keep_from = self._capture['responses']
                 collected_pages = page_num
                 log('✅', f'[{self.platform}] Page {page_num}: {len(all_jobs)} 个岗位')
                 if page_num < pages:
@@ -311,7 +348,7 @@ class CollectorBase:
             # JD 补齐钩子：仍在页面会话内（同源、带 Cookie）。普通失败由钩子自行熔断、不阻断采集；
             # 途中命中验证页 / 被 403、429 拦截时钩子返回原因，下面按风控码收口。
             if not last_code:
-                fill_risk = self.fill_job_descriptions(page, all_jobs)
+                fill_risk = self.fill_job_descriptions(page, all_jobs, pages)
 
         if last_code in self.terminal_codes:
             # 风控/环境异常：整批作废 + 清除断点，下次重头采（宁重复不遗漏）
@@ -325,18 +362,59 @@ class CollectorBase:
         # HTTP 桥是裸 json.dumps：这步转换此前从未接线，接口一采到岗位就在序列化处 500，
         # 渲染层只看到「返回空」，而「已采完」断点已经落盘，重跑还会被当成近期已采过而跳过
         # （2026-12-18 猎聘/智联首采现场）。转换失败时断点尚未写入，下次会重新采。
-        jobs = candidates_to_job_meta(all_jobs)
-        if collected_pages >= pages:
-            store.mark_combo_done(self.platform, city, query, pages=collected_pages, count=len(jobs))
+        jobs, seen = [], set()
+        for item in candidates_to_job_meta(all_jobs):
+            # 多段结果里同一岗位可能重复出现（平台排序漂移）：按 jobId 去重
+            key = str(item.get('jobId') or '') or str(item.get('url') or '')
+            if key and key in seen:
+                continue
+            if key:
+                seen.add(key)
+            jobs.append(item)
+        if collected_pages >= pages or reached_end:
+            # 已到平台最后一段时按「要求深度」记账，否则下次又会因页数不足重采
+            store.mark_combo_done(self.platform, city, query,
+                                  pages=pages if reached_end else collected_pages, count=len(jobs))
         return {'ok': True, 'code': 0, 'jobs': jobs, 'pages': collected_pages}
 
-    def fill_job_descriptions(self, page, jobs: list) -> str:
+    def fill_job_descriptions(self, page, jobs: list, pages: int = 1) -> str:
         """JD 补齐钩子：列表接口不带 JD 的平台在此逐岗补齐（同一页面会话内，同源带 Cookie）。
 
-        返回空串表示正常结束（含钩子自身熔断后提前结束）。返回非空原因表示补齐途中遇险
-        （验证页、403/429 等），骨架按风控码收口。默认不补（列表接口已带 JD 的平台）。
+        pages 是本次要求的页数，钩子据此放大单次补齐上限。返回空串表示正常结束
+        （含钩子自身熔断后提前结束）；返回非空原因表示补齐途中遇险（验证页、403/429 等），
+        骨架按风控码收口。默认不补（列表接口已带 JD 的平台）。
         """
         return ''
+
+    # ---------- 翻页（无限滚动列表）----------
+    def navigate_page(self, page, url: str, page_num: int) -> bool:
+        """加载第 page_num 页。无限滚动平台只有第 1 页需要打开，后续页在原页面上滚动加载。"""
+        if page_num > 1 and self.load_more_js:
+            return True
+        return goto_stable(page, url, wait=2.5)
+
+    def at_last_page(self) -> bool:
+        """最近一次搜索接口响应是否已是最后一段（子类按平台字段判断）。"""
+        return False
+
+    def load_more(self, page) -> str:
+        """无限滚动列表的「下一页」：滚动到底，等下一段搜索接口响应。
+
+        返回 'end'（平台已无更多，不再发请求）/ 'none'（等不到新响应，调用方按缺口处理）/ ''（已加载下一段）。
+        """
+        if self.at_last_page():
+            return 'end'
+        before = self._capture['responses']
+        for _ in range(SCROLL_LOAD_ATTEMPTS):
+            try:
+                page.evaluate(self.load_more_js)
+            except Exception:
+                pass
+            for _ in range(SCROLL_POLL_PER_ATTEMPT):
+                time.sleep(SCROLL_POLL_INTERVAL_SECONDS)
+                if self._capture['responses'] > before:
+                    return 'end' if self.at_last_page() else ''
+        return 'none'
 
     def _collect_dom_cards(self, page) -> list:
         """DOM 卡片兜底（接口拦截失败时用；JS 由子类提供）。"""

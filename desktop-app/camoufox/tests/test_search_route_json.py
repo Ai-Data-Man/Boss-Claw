@@ -170,7 +170,7 @@ class SearchRouteJsonTest(unittest.TestCase):
         session = {}
 
         class FillingCollector(DummyCollector):
-            def fill_job_descriptions(self, page, jobs):
+            def fill_job_descriptions(self, page, jobs, pages=1):
                 session['page_alive'] = page is not None
                 for item in jobs:
                     item.description = '补齐后的 JD'
@@ -183,7 +183,7 @@ class SearchRouteJsonTest(unittest.TestCase):
 
     def test_risk_during_jd_fill_settles_as_risk_without_checkpoint(self):
         class RiskyFillCollector(DummyCollector):
-            def fill_job_descriptions(self, page, jobs):
+            def fill_job_descriptions(self, page, jobs, pages=1):
                 return '详情页出现「访问验证」'
 
         ProgressStore().mark_combo_done('liepin', '武汉', '后端开发工程师', pages=1, count=9)
@@ -199,7 +199,7 @@ class SearchRouteJsonTest(unittest.TestCase):
         fills = []
 
         class RecordingFillCollector(DummyCollector):
-            def fill_job_descriptions(self, page, jobs):
+            def fill_job_descriptions(self, page, jobs, pages=1):
                 fills.append(len(jobs))
                 return ''
 

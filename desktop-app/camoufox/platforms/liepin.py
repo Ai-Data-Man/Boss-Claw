@@ -9,6 +9,7 @@
   - 数据源：接口 com.liepin.searchfront4c.pc-search-job（on_response 拦截 JSON，
     data.data.jobCardList，每项含 job / comp / recruiter 子对象）；DOM 卡片兜底
   - JD：列表接口不带，采完后在同一页面会话内逐岗同源抓取详情页补齐（见 fill_liepin_jd）
+  - 翻页：无限滚动，左栏岗位列表容器滚到底才加载下一段（见 JS_SCROLL_JOB_LIST）
   - 投递：点「聊一聊」→ 填写当前岗位招呼语 → 发送 → 确认文字消息
   - 安全：仅会话打开不计成功；code 35/36/32 类风控立即停止交人工
 
@@ -270,8 +271,12 @@ def _jd_cache_put(key: str, text: str) -> None:
     _JD_CACHE[key] = (time.time() + JD_CACHE_TTL_SECONDS, text)
 
 
-def fill_liepin_jd(page, jobs: list) -> str:
-    """逐岗补 JD（原地写入 JobCandidate.description）。返回遇险原因，空串 = 正常结束。"""
+def fill_liepin_jd(page, jobs: list, pages: int = 1) -> str:
+    """逐岗补 JD（原地写入 JobCandidate.description）。返回遇险原因，空串 = 正常结束。
+
+    pages 是本次采集的页数：单次上限按页数放大（每页 JD_FILL_MAX_PER_RUN 条），多页时第 2 页的岗位才不会没有 JD。
+    """
+    limit = JD_FILL_MAX_PER_RUN * max(1, int(pages or 1))
     todo = []
     for job in jobs:
         url = str(getattr(job, 'url', '') or '')
@@ -282,7 +287,7 @@ def fill_liepin_jd(page, jobs: list) -> str:
         if cached is not None:
             job.description = cached
             continue
-        if len(todo) < JD_FILL_MAX_PER_RUN:
+        if len(todo) < limit:
             todo.append((key, job))
     filled = streak = 0
     for index, (key, job) in enumerate(todo):
@@ -319,6 +324,20 @@ def fill_liepin_jd(page, jobs: list) -> str:
         log('📄', f'[liepin] JD 补齐：成功 {filled} / 尝试 {len(todo)} 条')
     return ''
 
+
+# 翻页 = 无限滚动：把左栏岗位列表容器滚到底，页面自己请求下一段（2026-12-18 实测：滚动后接口再发一次
+# pc-search-job，第 2 段 42 条、第 3 段 40 条，与第 1 段零重叠）。URL 里的 currentPage 在初始化时被忽略，
+# 整页导航只会又拿回第 1 段。优先用稳定语义类 job-list-box，找不到再按几何特征兜底（左栏、可滚动）。
+JS_SCROLL_JOB_LIST = r"""() => {
+  const box = document.querySelector('.job-list-box')
+    || [...document.querySelectorAll('div, section, ul, main')].find(el => {
+        const r = el.getBoundingClientRect();
+        return el.scrollHeight > el.clientHeight + 80 && el.clientHeight > 250 && r.x < 650 && r.width < 650;
+      });
+  if (!box) return false;
+  box.scrollTop = box.scrollHeight;
+  return true;
+}"""
 
 # DOM 卡片兜底提取（接口拦截失败时用）
 JS_DOM_CARDS = r"""() => {
@@ -461,6 +480,8 @@ class LiepinCollector(CollectorBase):
     capture_wait_attempts = 6
     # 会话已存在时，也要读取消息历史判断是否需要跳过。
     supports_already_sent = True
+    # 第 2 页起在原页面滚动加载（见 JS_SCROLL_JOB_LIST）
+    load_more_js = JS_SCROLL_JOB_LIST
     # 确认最长等待 15s + 收尾停顿 2.5s（对齐改造前取值）
     confirm_timeout_seconds = 15.0
     confirm_settle_seconds = 2.5
@@ -491,8 +512,13 @@ class LiepinCollector(CollectorBase):
     def dom_cards_js(self) -> str:
         return JS_DOM_CARDS
 
-    def fill_job_descriptions(self, page, jobs):
-        return fill_liepin_jd(page, jobs)
+    def fill_job_descriptions(self, page, jobs, pages: int = 1):
+        return fill_liepin_jd(page, jobs, pages)
+
+    def at_last_page(self) -> bool:
+        """猎聘接口不返回是否最后一段：下一段响应的岗位列表为空即视为到底。"""
+        last = (self._capture or {}).get('last')
+        return isinstance(last, dict) and not self.parse_api_payload(last)
 
     # ---------- 投递差异 ----------
     def find_action_button(self, page):

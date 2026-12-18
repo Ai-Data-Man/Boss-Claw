@@ -6,7 +6,8 @@
 口径来源：get_jobs(loks666) ZhiLian.java + 公开爬虫口径
   - 搜索 URL：https://www.zhaopin.com/sou/jl{city}/p{page}?kw={kw}
     站点现在把它重定向到 /jobs/?jl={city}&kw={kw}（2026-12-18 实测）；页内搜索框输入关键词回车后
-    才发起搜索（input[placeholder*='职位'] / input[name='kw']）
+    才发起搜索（input[placeholder*='职位'] / input[name='kw']）。路径里的 /p{page} 已无意义：
+    翻页是无限滚动，窗口滚到底才加载下一段（见 JS_SCROLL_WINDOW）
   - 数据源：fe-api.zhaopin.com/c/i/search/positions（POST，S_SOU_FULL_INDEX / S_SOU_WORK_CITY，
     pageSize=20；列表在 data.list，JD 在 jobDetailData.position.desc.description）
     旧接口 /c/i/sou 已不再被页面调用——监听旧特征时接口拦截永远为空，每个组合只剩 DOM 兜底的 1 条
@@ -201,6 +202,10 @@ JS_DOM_CARDS = r"""() => {
     return out;
 }"""
 
+# 翻页 = 无限滚动：把窗口滚到底，页面自己请求下一段（2026-12-18 实测：滚动后接口发 pageIndex=2，
+# 每段 20 条；响应 data.isEndPage=1 表示已是最后一段）。不直接调接口——请求体带会话票据，且不像真实用户。
+JS_SCROLL_WINDOW = r"""() => { window.scrollTo(0, document.documentElement.scrollHeight); return true; }"""
+
 # 投递按钮定位（返回状态机：ready / delivered / external / not_found）
 JS_FIND_DELIVER_BTN = r"""() => {
     const all = Array.from(document.querySelectorAll('button, a, [role="button"], span, div'));
@@ -251,6 +256,13 @@ class ZhaopinCollector(CollectorBase):
     supports_external_skip = True
     # 平台侧每日投递上限提示（复用 common 的通用判定词）
     limit_re = DAILY_LIMIT_RE
+    # 第 2 页起在原页面滚动加载（见 JS_SCROLL_WINDOW）
+    load_more_js = JS_SCROLL_WINDOW
+
+    # ---------- 翻页判尾 ----------
+    def at_last_page(self) -> bool:
+        data = ((self._capture or {}).get('last') or {}).get('data')
+        return isinstance(data, dict) and data.get('isEndPage') == 1
 
     # ---------- 采集差异 ----------
     def build_search_url(self, query, city, salary, page=1, criteria=None) -> str:
@@ -268,16 +280,16 @@ class ZhaopinCollector(CollectorBase):
     def dom_cards_js(self) -> str:
         return JS_DOM_CARDS
 
-    def after_navigate(self, page, query: str, page_num: int) -> bool | None:
-        """路径式 URL 不带关键词 → 第 1 页在页内搜索框输入并回车。
+    def after_navigate(self, page, query: str, page_num: int) -> bool | str | None:
+        """第 1 页：路径式 URL 不带关键词 → 在页内搜索框输入并回车。
 
-        返回 True 表示**已切换视图**：骨架（base.py 的 `if self.after_navigate(...): captured.clear()`）
-        据此丢弃切换前捕获的响应。智联第 1 页的页内搜索会整体替换结果列表，若不返回 True，
-        首屏**未筛选**列表的响应会残留并与新关键词结果一起交给 `format_jobs`
-        （结果串词、`sourceKeyword` 归属错误）。与 job51.py 页内跳页返回 True 同口径（审查 #9）。
+        返回 True 表示**已切换视图**：骨架据此只采用钩子调用之后到达的响应。智联第 1 页的页内搜索
+        会整体替换结果列表，若不返回 True，首屏**未筛选**列表的响应会残留并与新关键词结果一起交给
+        `format_jobs`（结果串词、`sourceKeyword` 归属错误）。与 job51.py 页内跳页返回 True 同口径（审查 #9）。
+        第 2 页起：滚动到底加载下一段。
         """
         if page_num != 1:
-            return None
+            return self.load_more(page)
         q = str(query or '').strip()
         if not q:
             return None
