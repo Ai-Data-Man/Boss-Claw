@@ -48,9 +48,14 @@ export function resolveLiepinCityCode(city?: string): string {
   return LIEPIN_CITY_CODES['全国'];
 }
 
-/** 数字 → URL 文本（整数去掉小数尾巴，否则保留 1 位） */
-function fmtSalaryNum(n: number): string {
-  return Number.isInteger(n) ? String(n) : n.toFixed(1);
+/**
+ * 年薪自定义区间（万元）。猎聘只接受**整数万**：带小数的码（18-30K 换算出的 `21.6$36`）会让
+ * 搜索接口直接返回「系统错误，请稍后再试！」（2026-12-18 真机对照：去掉薪资或改成 `22$36` 均正常返回岗位）。
+ * 取整一律向外（下限向下、上限向上）：平台侧只做粗筛，宁可多召回，精确区间由本地薪资硬筛收口。
+ * 与 `camoufox/platforms/liepin.py::_custom_range` **双源同步**（改一处必须改另一处）。
+ */
+function liepinCustomRange(lo: number, hi: number): string {
+  return `${Math.floor(lo + 1e-9)}$${Math.ceil(hi - 1e-9)}`;
 }
 
 /**
@@ -59,8 +64,8 @@ function fmtSalaryNum(n: number): string {
  * 设置页「薪资期望」是**月薪**自由文本（如 15-25K），猎聘只认**年薪档 / 年薪自定义区间**：
  *   1) 纯数字（1-2 位）→ 平台档位码透传（10万以下=1 … 100万以上=7）
  *   2) 年薪档名（如 16-20万）→ 对应档位码
- *   3) 年薪自定义区间（万元单位，如 9-11万）→ `9$11`（平台「自定义」写法）
- *   4) 月薪区间（K 为单位，如 15-25K）→ 换算年薪（×12 月 ÷ 10）后自定义 → `18$30`
+ *   3) 年薪自定义区间（万元单位，如 9-11万）→ `9$11`（平台「自定义」写法，整数万）
+ *   4) 月薪区间（K 为单位，如 15-25K）→ 换算年薪（×12 月 ÷ 10）后向外取整 → `18$30`
  *   5) 其余（单值 20K / 不限 / 无单位区间）→ 不附加（单值无法构成区间，宁可多召回不误杀）
  */
 export function resolveLiepinSalaryCode(salary?: string): string {
@@ -74,8 +79,8 @@ export function resolveLiepinSalaryCode(salary?: string): string {
   let hi = Number(m[2]);
   if (hi < lo) [lo, hi] = [hi, lo];
   const unit = (m[3] || '').toLowerCase();
-  if (unit === '万' || unit === 'w') return `${fmtSalaryNum(lo)}$${fmtSalaryNum(hi)}`;
-  if (unit === 'k') return `${fmtSalaryNum(lo * 1.2)}$${fmtSalaryNum(hi * 1.2)}`;
+  if (unit === '万' || unit === 'w') return liepinCustomRange(lo, hi);
+  if (unit === 'k') return liepinCustomRange(lo * 1.2, hi * 1.2);
   return '';
 }
 

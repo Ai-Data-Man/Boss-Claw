@@ -169,8 +169,8 @@ try {
   const acStoreFull = readFileSync(join(root, 'src', 'store', 'useAutoChatStore.ts'), 'utf8');
   ok('H1 hrAutoReply 配置字段（types）+ 默认 true（defaults，保现状）', typesSrc.includes('hrAutoReply?: boolean') && defaultsSrc.includes('hrAutoReply: true'));
   // H2 行为验收移 scheduled-chat-regression E7/E8（转人工收口/发送边界）；此处只守接线
-  ok('H2 chatJob 门控：关闭态 needsReply 转人工，不补发招呼语（行为见 scheduled-chat/watchlist）',
-    /result\.needsReply && useSettingsStore\.getState\(\)\.config\.hrAutoReply === false/.test(acStoreFull)
+  ok('H2 chatJob 门控：BOSS 关闭态 needsReply 转人工、非 BOSS 招聘方已先发消息（hasHrMessage）一律转人工，不补发招呼语（行为见 scheduled-chat E7/E8、L1–L4）',
+    /const handOverToHuman = result\.needsReply\s*&& \(platform === 'boss' \? useSettingsStore\.getState\(\)\.config\.hrAutoReply === false : result\.hasHrMessage === true\);/.test(acStoreFull)
       && acStoreFull.includes('HR 已回复：按设置不自动跟聊，请在会话中手动处理'));
   ok('H3 跟聊监听启动门控（关闭态拒绝；store 层覆盖 UI 外入口）',
     acFull.includes('要恢复请先打开右侧「HR 回复自动跟聊」开关')

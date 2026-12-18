@@ -50,7 +50,7 @@ try {
   });
 
   const require = createRequire(import.meta.url);
-  const { buildLiepinSearchUrl } = require(outfile);
+  const { buildLiepinSearchUrl, resolveLiepinSalaryCode } = require(outfile);
 
   /** 猎聘 URL 样例：全国 + 关键词，附 criteria / salary */
   const u = (patch = {}) =>
@@ -68,14 +68,28 @@ try {
   has('北京 → city=010', buildLiepinSearchUrl({ city: '北京' }), 'city=010&dq=010');
 
   // ---- 薪资 salaryCode（用户实测：10万以下 1 / 10-15万 2 / 自定义 9$11）----
+  // 猎聘只认整数万：2026-12-18 真机对照，18-30K 换算出的 21.6$36 让 pc-search-job 返回
+  // 「系统错误，请稍后再试！」并被风控词表命中，整批采集按风控码 35 锁 30 分钟；
+  // 去掉薪资或改成整数 22$36 均正常返回岗位。自定义区间一律向外取整（平台粗筛宁可多召回）。
   has('月薪区间 15-25K → 换算年薪自定义 18$30（原样 $，不 percent-encode）', u({ salary: '15-25K' }), 'salaryCode=18$30');
-  has('月薪区间 12-20k（小写）→ salaryCode=14.4$24', u({ salary: '12-20k' }), 'salaryCode=14.4$24');
+  has('月薪区间 12-20k（小写）→ salaryCode=14$24（14.4 向下取整）', u({ salary: '12-20k' }), 'salaryCode=14$24');
+  has('月薪区间 18-30K → salaryCode=21$36（21.6 实测触发接口系统错误）', u({ salary: '18-30K' }), 'salaryCode=21$36');
   has('年薪区间 9-11万 → salaryCode=9$11', u({ salary: '9-11万' }), 'salaryCode=9$11');
+  has('年薪区间 9.5-11万 → salaryCode=9$11（向外取整）', u({ salary: '9.5-11万' }), 'salaryCode=9$11');
   has('年薪档名 16-20万 → salaryCode=3', u({ salary: '16-20万' }), 'salaryCode=3');
   has('年薪档名 100万以上 → salaryCode=7', u({ salary: '100万以上' }), 'salaryCode=7');
   has('纯数字码直接透传 → salaryCode=2', u({ salary: '2' }), 'salaryCode=2');
   hasNot('单值 20K 不附加（无法构成区间）', u({ salary: '20K' }), 'salaryCode=');
   hasNot('薪资=不限 不附加', u({ salary: '不限' }), 'salaryCode=');
+  for (const raw of ['10-12K', '12-20k', '15-25K', '18-30K', '20-40K', '12.5-18K', '9.5-11万', '20.5-30.5W']) {
+    const code = resolveLiepinSalaryCode(raw);
+    const [lower, upper] = code.split('$').map(Number);
+    const annual = Number(raw.split(/[-~～至]/)[0]) * (/万|w/i.test(raw) ? 1 : 1.2);
+    const annualHi = Number(raw.split(/[-~～至]/)[1].replace(/[万wWkK]/, '')) * (/万|w/i.test(raw) ? 1 : 1.2);
+    hasNot(`${raw} 自定义区间不得带小数`, code, '.');
+    has(`${raw} 下限向下取整 ≤ ${annual}`, String(lower <= annual + 1e-9), 'true');
+    has(`${raw} 上限向上取整 ≥ ${annualHi}`, String(upper >= annualHi - 1e-9), 'true');
+  }
 
   // ---- 经验 workYearCode（区间式单值；用户实测 应届生 1 / 实习生 2 / 0$1 / 1$3 / 3$5 / 10$999）----
   has('1年以内 → workYearCode=0$1', u({ criteria: { experiences: ['1年以内'] } }), 'workYearCode=0$1');

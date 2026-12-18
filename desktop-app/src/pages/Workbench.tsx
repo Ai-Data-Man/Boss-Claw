@@ -2081,8 +2081,6 @@ export default function Workbench() {
     const cfx0 = cfg0.camoufox || { enabled: false, os: 'windows', pages: 1, prefer: false };
     if (!cfx0.enabled) return refuse('请在「设置 → Camoufox 隐身引擎」启用后再使用');
     if (isLockedOut(cfg0)) {
-      message.warning(`账号处于冷却期（剩余约 ${Math.ceil(cooldownRemaining(cfg0) / 60000)} 分钟），暂不能隐身采集`);
-      return 'skip';
       return refuse(`账号处于冷却期（剩余约 ${Math.ceil(cooldownRemaining(cfg0) / 60000)} 分钟），暂不能隐身采集`);
     }
     if (!profile) return refuse('请先在简历中心生成职业画像');
@@ -2202,7 +2200,7 @@ export default function Workbench() {
           // 平台级（未登录/单次动作失败）→ 只收尾本平台，后续平台继续。
           if (collectFaultScope(lastCode) === 'queue') queueAborted = true;
           if (isCamoufoxStopCode(lastCode)) {
-            addLog('error', `隐身采集命中风控码 ${lastCode}：${result.message || ''}。立即停止并进入冷却，请人工处理。`);
+            addLog('error', `隐身采集命中风控码 ${lastCode}：${result.message || ''}。立即停止并进入冷却，请人工处理（平台：${pfLabel}）。`);
             useSettingsStore.getState().setConfig({ pausedUntil: nextCooldownUntil(useSettingsStore.getState().config, classifyRiskCode(lastCode)) });
             markCollectRun(runId, baseRun, {
               status: 'failed', stage: 'failed', stageLabel: `风控码 ${lastCode}`, error: errMsg,
