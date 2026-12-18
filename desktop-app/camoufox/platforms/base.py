@@ -42,6 +42,7 @@ from .common import (
     goto_stable, risk_text_hit,
 )
 from .filters import build_filter_params, normalize_criteria, summarize_applied
+from .models import candidates_to_job_meta
 from .progress import ProgressStore, normalize_ttl_hours, ttl_from_config
 
 # 页面等待与节奏（改造前各平台共用同一组数值）
@@ -301,9 +302,14 @@ class CollectorBase:
             # 风控/环境异常：整批作废 + 清除断点，下次重头采（宁重复不遗漏）
             store.clear_combo(self.platform, city, query)
             return {'ok': False, 'code': last_code, 'message': last_msg, 'jobs': []}
+        # 出口先转成可 JSON 序列化的 dict，**再**写断点。采集器内部用 JobCandidate（进程内领域对象），
+        # HTTP 桥是裸 json.dumps：这步转换此前从未接线，接口一采到岗位就在序列化处 500，
+        # 渲染层只看到「返回空」，而「已采完」断点已经落盘，重跑还会被当成近期已采过而跳过
+        # （2026-12-18 猎聘/智联首采现场）。转换失败时断点尚未写入，下次会重新采。
+        jobs = candidates_to_job_meta(all_jobs)
         if collected_pages >= pages:
-            store.mark_combo_done(self.platform, city, query, pages=collected_pages, count=len(all_jobs))
-        return {'ok': True, 'code': 0, 'jobs': all_jobs, 'pages': collected_pages}
+            store.mark_combo_done(self.platform, city, query, pages=collected_pages, count=len(jobs))
+        return {'ok': True, 'code': 0, 'jobs': jobs, 'pages': collected_pages}
 
     def _collect_dom_cards(self, page) -> list:
         """DOM 卡片兜底（接口拦截失败时用；JS 由子类提供）。"""
