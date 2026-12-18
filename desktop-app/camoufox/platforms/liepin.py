@@ -8,6 +8,7 @@
     （薪资参数名以平台自生成链接为准：`salaryCode`，非 `salary`）
   - 数据源：接口 com.liepin.searchfront4c.pc-search-job（on_response 拦截 JSON，
     data.data.jobCardList，每项含 job / comp / recruiter 子对象）；DOM 卡片兜底
+  - JD：列表接口不带，采完后在同一页面会话内逐岗同源抓取详情页补齐（见 fill_liepin_jd）
   - 投递：点「聊一聊」→ 填写当前岗位招呼语 → 发送 → 确认文字消息
   - 安全：仅会话打开不计成功；code 35/36/32 类风控立即停止交人工
 
@@ -17,13 +18,14 @@
 import math
 import re
 import time
+from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from .base import CollectorBase
 from .filters import build_filter_params
 from .models import JobCandidate
-from .common import human_sleep, risk_text_hit
+from .common import human_sleep, log, risk_text_hit
 
 PLATFORM = 'liepin'
 
@@ -154,6 +156,168 @@ def format_jobs(raw: list, keyword: str = '', page: int = 0) -> list:
             sourcePage=int(page or 0),
         ))
     return out
+
+
+# ============================================================
+# JD 补齐：逐岗同源抓取详情页
+# ============================================================
+# 列表接口不带 JD（job 只有标题 / 薪资 / 地区 / 学历 / 经验 / 链接），JD 在详情页服务端直出的
+# dd[data-selector="job-intro-content"] 里（2026-12-18 实测；普通岗位 /job/ 与猎头匿名岗 /a/ 同构）。
+# 防风控口径（对照 camoufox_server.fill_boss_jd，只严不松）：
+#   · 不做整页导航，只在页面会话内 fetch 文档本身（每岗 1 个请求，不加载图片脚本等资源）；
+#   · 间隔 3~5.4s 带抖动（BOSS 的 card.json 是轻量接口才用 0.8s；这里是 17 万字符的完整文档）；
+#   · 跨组合缓存：同一岗位在多个关键词下反复出现，命中缓存不再请求；
+#   · 遇险即停：403 / 429 或验证、频控页 → 返回原因，骨架按风控码 35 收口；
+#     普通失败（网络错误）只走连续失败熔断，不阻断采集。
+JD_FETCH_JS = (
+    "(u) => fetch(u, { credentials: 'include' })"
+    ".then(async r => ({ status: r.status, body: await r.text() }))"
+    ".catch(e => ({ status: 0, error: String(e) }))"
+)
+JD_FILL_MAX_PER_RUN = 60
+JD_FILL_GAP_SECONDS = 4.0
+JD_FILL_FAIL_STREAK = 3
+JD_FILL_DESCRIPTION_MAX = 9000
+JD_CACHE_TTL_SECONDS = 6 * 3600
+JD_CACHE_MAX_ENTRIES = 2000
+# 只认强特征。泛化的「请稍后再试」不在此列：正常页面脚本里也可能出现，误停的代价太高。
+JD_RISK_RE = re.compile(
+    r'安全验证|访问验证|请按住滑块|访问过于频繁|操作过于频繁|账号异常|当前环境异常|系统检测到异常'
+    r'|aliyunwaf_|waf-nc-title'
+)
+_JOB_INTRO_SELECTOR = 'job-intro-content'
+_BLOCK_TAGS = frozenset({'br', 'p', 'div', 'li', 'tr', 'section', 'article',
+                         'h1', 'h2', 'h3', 'h4', 'h5', 'h6'})
+_JD_CACHE: dict = {}
+
+
+class _JobIntroParser(HTMLParser):
+    """取 dd[data-selector="job-intro-content"] 内的文本；块级标签与 <br> 还原为换行。"""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.depth = 0
+        self.skip = 0
+        self.parts: list = []
+
+    def handle_starttag(self, tag, attrs):
+        if not self.depth:
+            if tag == 'dd' and dict(attrs).get('data-selector') == _JOB_INTRO_SELECTOR:
+                self.depth = 1
+            return
+        if tag == 'dd':
+            self.depth += 1
+        if tag in ('script', 'style'):
+            self.skip += 1
+        elif tag in _BLOCK_TAGS:
+            self.parts.append('\n')
+
+    def handle_endtag(self, tag):
+        if not self.depth:
+            return
+        if tag in ('script', 'style') and self.skip:
+            self.skip -= 1
+        elif tag in _BLOCK_TAGS and not self.skip:
+            self.parts.append('\n')
+        if tag == 'dd':
+            self.depth -= 1
+
+    def handle_data(self, data):
+        if self.depth and not self.skip:
+            self.parts.append(data)
+
+    def text(self) -> str:
+        lines = [re.sub(r'[ \t\u00a0]+', ' ', line).strip() for line in ''.join(self.parts).split('\n')]
+        return '\n'.join(line for line in lines if line)
+
+
+def extract_liepin_jd(html: str) -> str:
+    """详情页 HTML → JD 正文；没有锚点节点时返回空串。"""
+    if not html or _JOB_INTRO_SELECTOR not in html:
+        return ''
+    parser = _JobIntroParser()
+    try:
+        parser.feed(html)
+    except Exception:
+        return ''
+    return parser.text()[:JD_FILL_DESCRIPTION_MAX]
+
+
+def _is_liepin_job_url(url: str) -> bool:
+    """只抓站内岗位详情页（/job/、/a/）；外链岗位不请求。"""
+    try:
+        u = urlsplit(str(url or ''))
+    except Exception:
+        return False
+    host = (u.hostname or '').lower()
+    on_site = host == 'liepin.com' or host.endswith('.liepin.com')
+    return u.scheme == 'https' and on_site and (u.path.startswith('/job/') or u.path.startswith('/a/'))
+
+
+def _jd_cache_get(key: str):
+    hit = _JD_CACHE.get(key)
+    if not hit:
+        return None
+    if time.time() > hit[0]:
+        _JD_CACHE.pop(key, None)
+        return None
+    return hit[1]
+
+
+def _jd_cache_put(key: str, text: str) -> None:
+    if len(_JD_CACHE) >= JD_CACHE_MAX_ENTRIES:
+        _JD_CACHE.clear()
+    _JD_CACHE[key] = (time.time() + JD_CACHE_TTL_SECONDS, text)
+
+
+def fill_liepin_jd(page, jobs: list) -> str:
+    """逐岗补 JD（原地写入 JobCandidate.description）。返回遇险原因，空串 = 正常结束。"""
+    todo = []
+    for job in jobs:
+        url = str(getattr(job, 'url', '') or '')
+        if str(getattr(job, 'description', '') or '').strip() or not _is_liepin_job_url(url):
+            continue
+        key = str(getattr(job, 'jobId', '') or '') or url
+        cached = _jd_cache_get(key)
+        if cached is not None:
+            job.description = cached
+            continue
+        if len(todo) < JD_FILL_MAX_PER_RUN:
+            todo.append((key, job))
+    filled = streak = 0
+    for index, (key, job) in enumerate(todo):
+        if index:
+            human_sleep(JD_FILL_GAP_SECONDS, 0.35, JD_FILL_GAP_SECONDS * 0.75)
+        try:
+            res = page.evaluate(JD_FETCH_JS, job.url) or {}
+        except Exception as e:
+            res = {'status': 0, 'error': str(e)[:80]}
+        status = int(res.get('status') or 0)
+        if status in (403, 429):
+            log('⚠️', f'[liepin] JD 补齐被 HTTP {status} 拦截，立即停止并按风控收口')
+            return f'详情页请求被拒（HTTP {status}）'
+        body = str(res.get('body') or '')
+        hit = JD_RISK_RE.search(body) if body else None
+        if hit:
+            log('⚠️', f'[liepin] JD 补齐命中「{hit.group(0)}」，立即停止并按风控收口')
+            return f'详情页出现「{hit.group(0)}」'
+        if status != 200 and status != 404:
+            streak += 1
+            log('⚠️', f'[liepin] JD 补齐失败（HTTP {status} {str(res.get("error") or "")[:60]}）')
+            if streak >= JD_FILL_FAIL_STREAK:
+                log('⚠️', f'[liepin] JD 补齐连续失败 {streak} 次，熔断停止（余下岗位按无 JD 入库）')
+                break
+            continue
+        # 200 或 404（岗位已下线）：都是「确实拿到了页面」，记入缓存、不计失败
+        streak = 0
+        jd = extract_liepin_jd(body)
+        _jd_cache_put(key, jd)
+        if jd:
+            job.description = jd
+            filled += 1
+    if todo:
+        log('📄', f'[liepin] JD 补齐：成功 {filled} / 尝试 {len(todo)} 条')
+    return ''
 
 
 # DOM 卡片兜底提取（接口拦截失败时用）
@@ -326,6 +490,9 @@ class LiepinCollector(CollectorBase):
 
     def dom_cards_js(self) -> str:
         return JS_DOM_CARDS
+
+    def fill_job_descriptions(self, page, jobs):
+        return fill_liepin_jd(page, jobs)
 
     # ---------- 投递差异 ----------
     def find_action_button(self, page):

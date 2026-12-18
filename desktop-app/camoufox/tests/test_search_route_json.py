@@ -42,9 +42,9 @@ PAYLOAD = {'flag': 1, 'data': {'list': [
 
 
 class FakeResponse:
-    def __init__(self, url, payload):
+    def __init__(self, url, payload, status=200):
         self.url = url
-        self.status = 200
+        self.status = status
         self.headers = {'content-type': 'application/json; charset=utf-8'}
         self._payload = payload
 
@@ -99,8 +99,9 @@ class SearchRouteJsonTest(unittest.TestCase):
         self._env.stop()
         self._tmp.cleanup()
 
-    def _post_search(self, dom_cards=()):
+    def _post_search(self, dom_cards=(), api_status=200, collector_cls=DummyCollector, force=False):
         """走真实 do_POST + 真实 _send；只把 socket 写出与浏览器换成假的。"""
+        registry.registry.register('liepin', collector_cls())
         statuses = []
         page = FakePage(dom_cards)
 
@@ -109,13 +110,16 @@ class SearchRouteJsonTest(unittest.TestCase):
             yield page
 
         def fake_goto(target, url, **kwargs):
-            target.handlers['response'](FakeResponse(API, PAYLOAD))
+            target.handlers['response'](FakeResponse(API, PAYLOAD, status=api_status))
             return True
 
         handler = server.CamoufoxHandler.__new__(server.CamoufoxHandler)
         handler.path = '/search?token=offline-test'
         handler.server = SimpleNamespace(token='offline-test')
-        handler._read_body = lambda: {'platform': 'liepin', 'query': '后端开发工程师', 'city': '武汉', 'pages': 1}
+        body = {'platform': 'liepin', 'query': '后端开发工程师', 'city': '武汉', 'pages': 1}
+        if force:
+            body['force'] = True
+        handler._read_body = lambda: dict(body)
         sink = io.BytesIO()
         handler.wfile = sink
         handler.send_response = lambda status: statuses.append(status)
@@ -125,7 +129,8 @@ class SearchRouteJsonTest(unittest.TestCase):
                 patch.object(base, 'open_browser', fake_browser), \
                 patch.object(base, 'load_cookies', lambda platform='boss': []), \
                 patch.object(base, 'goto_stable', fake_goto), \
-                patch.object(base, 'risk_text_hit', lambda target: ''):
+                patch.object(base, 'risk_text_hit', lambda target: ''), \
+                patch.object(base, 'RENDER_WAIT_INTERVAL_SECONDS', 0):
             handler.do_POST()
         return statuses[0], json.loads(sink.getvalue().decode('utf-8'))
 
@@ -160,6 +165,51 @@ class SearchRouteJsonTest(unittest.TestCase):
             status, body = self._post_search(dom_cards=[card])
         self.assertEqual(status, 200)
         self.assertEqual(body['jobs'], [card])
+
+    def test_jd_fill_runs_inside_the_session_and_reaches_the_bridge(self):
+        session = {}
+
+        class FillingCollector(DummyCollector):
+            def fill_job_descriptions(self, page, jobs):
+                session['page_alive'] = page is not None
+                for item in jobs:
+                    item.description = '补齐后的 JD'
+                return ''
+
+        status, body = self._post_search(collector_cls=FillingCollector)
+        self.assertTrue(session['page_alive'], 'JD 补齐必须在浏览器会话内进行（同源、带 Cookie）')
+        self.assertEqual((body['jobs'][0]['description'], body['jobs'][1]['description']), ('补齐后的 JD',) * 2)
+        self.assertTrue(ProgressStore().combo_entry('liepin', '武汉', '后端开发工程师')['done'])
+
+    def test_risk_during_jd_fill_settles_as_risk_without_checkpoint(self):
+        class RiskyFillCollector(DummyCollector):
+            def fill_job_descriptions(self, page, jobs):
+                return '详情页出现「访问验证」'
+
+        ProgressStore().mark_combo_done('liepin', '武汉', '后端开发工程师', pages=1, count=9)
+        status, body = self._post_search(collector_cls=RiskyFillCollector, force=True)
+        self.assertEqual(status, 200)
+        self.assertFalse(body['ok'])
+        self.assertEqual(body['code'], 35)
+        self.assertIn('JD 补齐时命中', body['message'])
+        self.assertEqual(body['jobs'], [], '遇险时整批作废，不把未补全的半截结果交出去')
+        self.assertIsNone(ProgressStore().combo_entry('liepin', '武汉', '后端开发工程师'), '遇险必须清断点')
+
+    def test_search_api_429_settles_as_risk_and_never_fills_jd(self):
+        fills = []
+
+        class RecordingFillCollector(DummyCollector):
+            def fill_job_descriptions(self, page, jobs):
+                fills.append(len(jobs))
+                return ''
+
+        status, body = self._post_search(api_status=429, collector_cls=RecordingFillCollector)
+        self.assertEqual(status, 200)
+        self.assertFalse(body['ok'])
+        self.assertEqual(body['code'], 35)
+        self.assertIn('HTTP 429', body['message'])
+        self.assertEqual((fills, body['jobs']), ([], []), '被限流后不得再发补 JD 请求')
+        self.assertIsNone(ProgressStore().combo_entry('liepin', '武汉', '后端开发工程师'))
 
 
 if __name__ == '__main__':

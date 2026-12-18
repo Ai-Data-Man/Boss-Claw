@@ -221,6 +221,7 @@ class CollectorBase:
         all_jobs: list = []
         last_code = 0
         last_msg = ''
+        fill_risk = ''
         collected_pages = 0
         captured: list = []
 
@@ -233,12 +234,16 @@ class CollectorBase:
                     log('⚠️', f'[{self.platform}] 注入 Cookie 失败：{e}')
 
             parse_error = {'hit': False}  # 本页接口解析是否异常（供断点推进判据）
+            api_blocked = {'status': 0}   # 搜索接口被 403/429 拦截：限流 / WAF 信号，不能当成「没岗位」
 
             def on_response(response):
                 try:
-                    if response.status != 200:
-                        return
                     if not self.match_api_url(response.url or ''):
+                        return
+                    if response.status in (403, 429):
+                        api_blocked['status'] = response.status
+                        return
+                    if response.status != 200:
                         return
                     ctype = (response.headers.get('content-type') or '')
                     if 'json' not in ctype and ctype:
@@ -275,6 +280,11 @@ class CollectorBase:
                     if captured:
                         break
                     time.sleep(RENDER_WAIT_INTERVAL_SECONDS)
+                if api_blocked['status']:
+                    # 搜索接口被拦截（限流 / WAF）：按风控收口，绝不继续当成「没岗位」往下跑
+                    log('⚠️', f'[{self.platform}] 搜索接口返回 HTTP {api_blocked["status"]}，按风控收口')
+                    last_code, last_msg = 35, f'风控：{self.label}搜索接口 HTTP {api_blocked["status"]}（疑似限流或拦截）'
+                    break
                 dom_jobs = self._collect_dom_cards(page)
                 if captured:
                     all_jobs.extend(self.format_jobs(captured, query, page_num))
@@ -298,10 +308,19 @@ class CollectorBase:
                     human_sleep(PAGE_DELAY_BASE_SECONDS + (page_num % 3),
                                 PAGE_DELAY_JITTER_RATIO, PAGE_DELAY_MIN_SECONDS)
 
+            # JD 补齐钩子：仍在页面会话内（同源、带 Cookie）。普通失败由钩子自行熔断、不阻断采集；
+            # 途中命中验证页 / 被 403、429 拦截时钩子返回原因，下面按风控码收口。
+            if not last_code:
+                fill_risk = self.fill_job_descriptions(page, all_jobs)
+
         if last_code in self.terminal_codes:
             # 风控/环境异常：整批作废 + 清除断点，下次重头采（宁重复不遗漏）
             store.clear_combo(self.platform, city, query)
             return {'ok': False, 'code': last_code, 'message': last_msg, 'jobs': []}
+        if fill_risk:
+            # JD 补齐途中遇险：与搜索遇险同口径 —— 整批作废 + 清断点 + 交人工，不在受控状态下继续请求
+            store.clear_combo(self.platform, city, query)
+            return {'ok': False, 'code': 35, 'message': f'风控：{fill_risk}（{self.label} JD 补齐时命中）', 'jobs': []}
         # 出口先转成可 JSON 序列化的 dict，**再**写断点。采集器内部用 JobCandidate（进程内领域对象），
         # HTTP 桥是裸 json.dumps：这步转换此前从未接线，接口一采到岗位就在序列化处 500，
         # 渲染层只看到「返回空」，而「已采完」断点已经落盘，重跑还会被当成近期已采过而跳过
@@ -310,6 +329,14 @@ class CollectorBase:
         if collected_pages >= pages:
             store.mark_combo_done(self.platform, city, query, pages=collected_pages, count=len(jobs))
         return {'ok': True, 'code': 0, 'jobs': jobs, 'pages': collected_pages}
+
+    def fill_job_descriptions(self, page, jobs: list) -> str:
+        """JD 补齐钩子：列表接口不带 JD 的平台在此逐岗补齐（同一页面会话内，同源带 Cookie）。
+
+        返回空串表示正常结束（含钩子自身熔断后提前结束）。返回非空原因表示补齐途中遇险
+        （验证页、403/429 等），骨架按风控码收口。默认不补（列表接口已带 JD 的平台）。
+        """
+        return ''
 
     def _collect_dom_cards(self, page) -> list:
         """DOM 卡片兜底（接口拦截失败时用；JS 由子类提供）。"""
