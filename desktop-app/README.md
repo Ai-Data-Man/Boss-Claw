@@ -2,7 +2,7 @@
 
 > 面向求职者的**本地 AI 投递助手**，**独立桌面应用，不占用你的浏览器**。单窗口桌面应用：固定功能侧栏 + 工作台三栏（侧栏 + 中栏消息进度 + 右栏内置浏览器） + 其余页面双栏；应用后台自动投递简历的同时，你的 Chrome / Edge / Firefox 照常使用。
 
-> 功能指南见仓库根 [`README.md`](../README.md) 与本文「功能闭环」「公开架构」「常见问题」三节；需求与决策文档位于本地 `docs/`（`.gitignore` 忽略，**未随仓库分发**）。
+> 产品介绍与完整功能指南见上游 README（https://github.com/YanQuan-dozzy/Boss-Claw）；本 fork 相对上游的改动见仓库根 [`README.md`](../README.md)；开发侧说明见本文「功能闭环」「公开架构」「常见问题」三节；需求与决策文档位于本地 `docs/`（`.gitignore` 忽略，**未随仓库分发**）。
 
 ***
 
@@ -86,7 +86,7 @@
 
 ### 外部 Agent 通道
 
-* **外部 Agent 通道**（默认关闭）：应用内控制桥（`electron/control-bridge.cjs`，仅监听 `127.0.0.1:17650`，除 `/health` 外要求 `x-bossclaw-token`，令牌写入 `<userData>/control-bridge.json`）+ 零依赖 stdio MCP 服务器 `mcp/bossclaw-mcp`（**9 工具 / 3 组**：运行控制 3 · 应用控制 2 · agent 代答 4）。动作由渲染层白名单 `controlRuntime.ts` 强制，**不提供绕过验证码 / 绕过速率限制 / 改安全参数的能力**；**发送类动作默认关闭** —— 仅当用户已在应用内开启「全自动」（`executionMode === 'auto'`）时 `deliverySendNow`（及 MCP 代答组 `bossclaw_agent_send`）才可用，自动沟通引擎 `autochatStart` / `autochatStep` 另受冷却 / 每日上限 / 招呼语非空守卫，所有发送均复用应用自带安全引擎。
+* **外部 Agent 通道**（本 fork 默认开启：随应用自启，`--no-control-bridge` 或 `BOSSCLAW_CONTROL=0` 可关；上游为默认关闭）：应用内控制桥（`electron/control-bridge.cjs`，仅监听 `127.0.0.1:17650`，除 `/health` 外要求 `x-bossclaw-token`，令牌写入 `<userData>/control-bridge.json`）+ 零依赖 stdio MCP 服务器 `mcp/bossclaw-mcp`（**9 工具 / 3 组**：运行控制 3 · 应用控制 2 · agent 代答 4）。动作由渲染层白名单 `controlRuntime.ts` 强制，**不提供绕过验证码 / 绕过速率限制 / 改安全参数的能力**；**发送类动作默认关闭** —— 仅当用户已在应用内开启「全自动」（`executionMode === 'auto'`）时 `deliverySendNow`（及 MCP 代答组 `bossclaw_agent_send`）才可用，自动沟通引擎 `autochatStart` / `autochatStep` 另受冷却 / 每日上限 / 招呼语非空守卫，所有发送均复用应用自带安全引擎。
 
 * **Agent 代答**（`main` 新增）：用户**未配置 AI API Key** 时，应用内 AI 调用（岗位分析 / 职业画像 / 打招呼语 / 定制简历）由 `agentAnswer.ts` 挂入本地待答队列并等待，在线外部 Agent 经 `bossclaw_agent_tasks`（长轮询，**领取即心跳**）领取、用自有模型生成、`bossclaw_agent_submit` 回填；超时 / 取消 / 无心跳则回落应用内本地规则。心跳窗口 90s，单任务等待 30~240s，JSON 纠错最多 1 次。**只搬运「提示词 ↔ 生成文本」**，回填仍走应用既有校验链。
 
@@ -119,7 +119,7 @@ desktop-app/
 ├── .editorconfig                     # 跨编辑器编码风格
 ├── electron/
 │   ├── main.cjs                      # 主进程：单窗口 + webview + IPC + CloakBrowser
-│   ├── control-bridge.cjs            # 本地控制桥（外部 Agent / MCP 用，127.0.0.1:17650，默认关闭）
+│   ├── control-bridge.cjs            # 本地控制桥（外部 Agent / MCP 用，127.0.0.1:17650，本 fork 默认开启）
 │   ├── preload/
 │   │   ├── app.cjs                   # 主窗口安全接口（contextBridge）
 │   │   ├── webview.cjs               # 内置浏览器 guest 页回传 + 真实输入 + 采集
@@ -332,7 +332,7 @@ release/
 | `GET /state[?path=a.b.c]` | 渲染层实时状态快照（可点路径裁剪），含 `agentAnswer` 代答统计 |
 | `POST /action` | `{ action, params }` → 渲染层白名单动作（`src/lib/controlRuntime.ts`） |
 
-- **开启条件**：`BOSSCLAW_CONTROL=1` 或 `--control-bridge`（`start-bossclaw.cmd` 默认带上，`--no-agent` 关闭）；显式关闭优先；未提供则完全不启动。
+- **开启条件**：本 fork 自 2026-12-09 起默认开启（上游为默认关闭，需 `BOSSCLAW_CONTROL=1` 或 `--control-bridge` 才启动）。显式关闭优先：`--no-control-bridge` 或 `BOSSCLAW_CONTROL=0`；`--control-bridge` 或 `BOSSCLAW_CONTROL=1` 为显式开启。
 - **端口**：默认 `17650`（`BOSSCLAW_CONTROL_PORT` 可覆盖，被占用自动 +1…+9）；除 `/health` 外必须带 `x-bossclaw-token`，令牌写入 `<userData>/control-bridge.json`。
 - **边界**：白名单只覆盖状态读取、切页、主题、暂停 / 恢复投递、平台与调度配置、数据写入、AI 生成、浏览器只读与白名单操作、agent 代答收发；主进程侧仅窗口控制与截图。**无发送消息 / 批量投递 / 绕过验证码 / 改 `SAFETY_LIMITS` 的能力。**
 
@@ -370,6 +370,10 @@ release/
 
 ## 变更记录
 
+* **v26.12.0（2026-12-19 发布，本 fork）** — fork 的第一个正式版，版本号自此改用 `YY.MM.PATCH`，与上游的 `2.x` 序列无关：
+  * 内容为上游 v2.6.5 加本 fork 的全部改动（远程岗位采集、特别关注暂存、薪资绝对下限、外部 Agent 接管、统计明细下钻、猎聘与智联隐身采集修复等），逐项说明见仓库根 `README.md` 的「本 fork 在上游基础上改了什么」。
+  * 提交历史按主题整理为 20 个提交；整理前的原始历史保留在标签 `pre-tidy-2026-12-19`。
+*
 * **v2.6.5（2026-12-15 发布）** — 工作台检索与批量 + 投递可解释性 + 投后闭环：
   * **工作台检索与批量**：工作台补搜索 / 组合筛选（平台·状态·匹配档·星标）/ 排序，多选批量（确认·忽略·删除·星标），岗位卡支持星标与私人备注；长列表改窗口化渲染，几百条岗位滚动不再卡。
   * **投递可解释性**：新增 `diagnostics.ts`（失败诊断摘要）、`diagPack.ts`（一键导出排障包）、`engineRouting.ts`（平台 × 传送通道判据收口）；「待核实」原因改为三分给人工作业出口，卡住的队列任务可「撤回」。
